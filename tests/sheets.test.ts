@@ -186,7 +186,12 @@ describe("temporary files", () => {
   });
 
   afterEach(async () => {
-    process.env.TMPDIR = originalTmpdir;
+    // assigning undefined would set the text "undefined": Linux has no TMPDIR
+    if (originalTmpdir === undefined) {
+      delete process.env.TMPDIR;
+    } else {
+      process.env.TMPDIR = originalTmpdir;
+    }
     vi.restoreAllMocks();
     await rm(directory, { recursive: true, force: true });
   });
