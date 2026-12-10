@@ -1,7 +1,4 @@
-import { Duplex, pipeline, Transform, type Readable } from "node:stream";
-import { finished } from "node:stream/promises";
-import { crc32 } from "node:zlib";
-import unzipper, { type Entry } from "unzipper";
+import { Duplex, type Readable } from "node:stream";
 import {
   addSecondsToTimeFormats,
   dropEmptyValues,
@@ -26,6 +23,7 @@ import type {
 } from "./types.js";
 import { createSheetHandler } from "./worksheet.js";
 import { Gate, parseXml } from "./xml.js";
+import { ZipReader, type ZipEntry } from "./zip.js";
 
 const SIGNATURE_LENGTH = 4;
 
@@ -62,60 +60,6 @@ function checkSignature(start: Buffer): Error | undefined {
   return new Error(
     `The file isn't a zip, so it isn't an xlsx file: it starts with the bytes ${bytes.join(" ")}`,
   );
-}
-
-/** The bytes all the zip's entries may inflate to, and have so far. */
-interface InflateBudget {
-  readonly limit: number;
-  used: number;
-}
-
-/**
- * An entry's data. Its bytes count towards the budget, past which it fails
- * with a RangeError, and it fails at its end if its CRC-32 doesn't match the
- * one in its header, so a corrupt entry that still inflates fails rather
- * than giving wrong rows. Entries with a data descriptor keep their CRC-32
- * after the data, which unzipper doesn't pass on: those go unchecked, as do
- * parts that are only drained, whose bytes nothing reads.
- */
-function inflate(
-  entry: Entry,
-  budget: InflateBudget,
-  verify: boolean,
-): Readable {
-  const { flags, crc32: expected } = entry.vars;
-  const checkCrc = verify && (flags & 0x08) === 0;
-  let crc = 0;
-
-  const check = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      budget.used += chunk.length;
-      if (budget.used > budget.limit) {
-        callback(
-          new RangeError(
-            `The zip inflates to more than ${budget.limit} bytes, the maxUncompressedBytes limit, in ${entry.path}`,
-          ),
-        );
-        return;
-      }
-      if (checkCrc) {
-        crc = crc32(chunk, crc);
-      }
-      callback(null, chunk);
-    },
-    flush(callback) {
-      callback(
-        !checkCrc || crc === expected
-          ? null
-          : new Error(
-              `${entry.path} is corrupt: its CRC-32 is ${crc.toString(16)}, not ${expected.toString(16)}`,
-            ),
-      );
-    },
-  });
-
-  // errors reach the consumer through check, and its destroy reaches entry
-  return pipeline(entry, check, () => undefined);
 }
 
 /** A copy without `g` and `y`, so `test` keeps no state between sheets. */
@@ -164,14 +108,6 @@ export function createExcelWorkbookStream(
   let styles: WorkbookStyles | undefined;
   let sharedStrings: WorkbookSharedStrings | undefined;
   let sawWorksheet = false;
-  const budget = { limit: maxUncompressedBytes, used: 0 };
-
-  // Entries are handled one at a time in zip order. unzipper can emit the
-  // next entry while the last few kilobytes of the previous one are still
-  // unread, and two sheets must not push rows at the same time.
-  let queue = Promise.resolve();
-  let zipEnded = false;
-  let pendingWrite: ((error?: Error | null) => void) | undefined;
   // the first bytes of the file, until there are enough to tell what it is
   let start: Buffer | undefined = Buffer.alloc(0);
   // the zip paths of the parts read so far, lowercased
@@ -181,16 +117,6 @@ export function createExcelWorkbookStream(
     if (!stream.destroyed) {
       stream.destroy(toError(error));
     }
-  }
-
-  const inflated = (entry: Entry, verify = true) =>
-    inflate(entry, budget, verify);
-
-  /** Reads an entry to its end without keeping it: its bytes still count. */
-  async function drain(entry: Entry): Promise<void> {
-    const data = inflated(entry, false);
-    data.resume();
-    await finished(data);
   }
 
   function emit(row: RowWithValues): void {
@@ -216,21 +142,23 @@ export function createExcelWorkbookStream(
     await parseXml(source, handler, { gate, signal });
   }
 
-  async function handleSheet(entry: Entry, path: string): Promise<void> {
+  // An entry is opened before its handler's first await, or not at all: the
+  // reader reads past the entries not opened, counting their bytes against
+  // maxUncompressedBytes all the same.
+  async function handleSheet(entry: ZipEntry, path: string): Promise<void> {
     switch (sheetAction(path, matches, known)) {
       case "skip":
-        await drain(entry);
         return;
 
       case "parse":
-        await parseSheet(inflated(entry));
+        await parseSheet(entry.open());
         return;
 
       case "spool": {
         // the sheet's name, the styles or the shared strings come later in
         // the zip: keep the sheet until the end
         internals.onSpool?.(path);
-        const data = spool.write(inflated(entry), signal);
+        const data = spool.write(entry.open(), signal);
         spooled.push({ path, data });
         await data;
         return;
@@ -238,7 +166,9 @@ export function createExcelWorkbookStream(
     }
   }
 
-  async function handleEntry(entry: Entry): Promise<void> {
+  // the reader hands over entries one at a time, in zip order, each once the
+  // last one's handler is done: two sheets never push rows at once
+  async function handleEntry(entry: ZipEntry): Promise<void> {
     const path = entry.path.replaceAll("\\", "/").toLowerCase();
 
     // Part names compare without case, and a package holds each part once:
@@ -253,15 +183,15 @@ export function createExcelWorkbookStream(
 
     switch (partKind(path, known.rels)) {
       case "workbook":
-        known.info = await parseWorkbookInfo(inflated(entry), signal);
+        known.info = await parseWorkbookInfo(entry.open(), signal);
         return;
 
       case "rels":
-        known.rels = await parseWorkbookRels(inflated(entry), signal);
+        known.rels = await parseWorkbookRels(entry.open(), signal);
         return;
 
       case "styles": {
-        const parsed = await parseWorkbookStyles(inflated(entry), signal);
+        const parsed = await parseWorkbookStyles(entry.open(), signal);
         styles = alwaysAddSecondsToCustomTimeFormat
           ? addSecondsToTimeFormats(parsed)
           : parsed;
@@ -270,10 +200,7 @@ export function createExcelWorkbookStream(
       }
 
       case "sharedStrings":
-        sharedStrings = await parseWorkbookSharedStrings(
-          inflated(entry),
-          signal,
-        );
+        sharedStrings = await parseWorkbookSharedStrings(entry.open(), signal);
         known.sharedStrings = true;
         return;
 
@@ -283,14 +210,11 @@ export function createExcelWorkbookStream(
         return;
 
       case "other":
-        await drain(entry);
         return;
     }
   }
 
   async function finish(): Promise<void> {
-    await queue;
-
     // an empty zip, or another kind of document, such as a .docx
     if (known.info === undefined && !sawWorksheet) {
       throw new Error(
@@ -310,31 +234,35 @@ export function createExcelWorkbookStream(
     stream.push(null);
   }
 
-  function onZipEnd(): void {
-    if (zipEnded) {
-      return;
+  const reader = new ZipReader(handleEntry, { maxUncompressedBytes });
+  // the reader is done at the zip's end of central directory record, though
+  // bytes may follow it: the reader takes them and ignores them
+  reader.done.then(finish).catch(fail);
+
+  /** Gives the reader the file's bytes, once its first four show a zip. */
+  function take(chunk: Buffer, callback: (error?: Error | null) => void) {
+    let data = chunk;
+    if (start !== undefined) {
+      // the first bytes are held until there are four, so the file is told
+      // by the same bytes however it is cut
+      start = Buffer.concat([start, chunk]);
+      if (start.length < SIGNATURE_LENGTH) {
+        callback();
+        return;
+      }
+      const error = checkSignature(start.subarray(0, SIGNATURE_LENGTH));
+      if (error !== undefined) {
+        callback(error);
+        return;
+      }
+      data = start;
+      start = undefined;
     }
 
-    zipEnded = true;
-    // unzipper never acknowledges a write that holds bytes past the end of
-    // the zip, so let the source carry on
-    const resume = pendingWrite;
-    pendingWrite = undefined;
-    resume?.();
-
-    finish().catch(fail);
+    // acknowledged once the reader takes the bytes, so a slow sheet holds
+    // the source back
+    reader.write(data, callback);
   }
-
-  const unzip = unzipper.Parse();
-  unzip.on("error", fail);
-  unzip.on("entry", (entry: Entry) => {
-    queue = queue.then(() => handleEntry(entry));
-    queue.catch(fail);
-  });
-  // unzipper ends its readable side when it has read the end of central
-  // directory record, the only signal it gives when bytes follow the zip
-  unzip.on("end", onZipEnd);
-  unzip.resume();
 
   const stream = new Duplex({
     readableObjectMode: true,
@@ -344,68 +272,37 @@ export function createExcelWorkbookStream(
     },
 
     write(chunk: Buffer, _encoding, callback) {
-      // unzipper acknowledges a write only once it has taken bytes from it,
-      // so it would never acknowledge an empty one
-      if (chunk.length === 0) {
-        callback();
-        return;
-      }
+      take(chunk, callback);
+    },
 
-      let data = chunk;
-      if (start !== undefined) {
-        // the first bytes are held until there are four, so the file is
-        // told by the same bytes however it is cut
-        start = Buffer.concat([start, chunk]);
-        if (start.length < SIGNATURE_LENGTH) {
-          callback();
-          return;
-        }
-        const error = checkSignature(start.subarray(0, SIGNATURE_LENGTH));
-        if (error !== undefined) {
-          callback(error);
-          return;
-        }
-        data = start;
-        start = undefined;
-      }
-
-      if (zipEnded) {
-        // bytes after the end of the zip
-        callback();
-        return;
-      }
-
-      pendingWrite = callback;
-      unzip.write(data, (error) => {
-        if (pendingWrite === callback) {
-          pendingWrite = undefined;
-          callback(error);
-        }
-      });
+    writev(chunks, callback) {
+      // the writes that waited for the reader, as one
+      take(Buffer.concat(chunks.map(({ chunk }) => chunk as Buffer)), callback);
     },
 
     final(callback) {
-      // a file of fewer than four bytes
-      if (start !== undefined && start.length > 0) {
-        const error = checkSignature(start);
+      if (start !== undefined) {
+        // a file of fewer than four bytes
+        const error =
+          start.length === 0
+            ? new Error("The file is empty, so it isn't an xlsx file")
+            : checkSignature(start);
         if (error !== undefined) {
           callback(error);
           return;
         }
-        unzip.write(start);
+        reader.write(start, () => undefined);
+        start = undefined;
       }
-      start = undefined;
 
-      // a zip cut short makes unzipper fail with FILE_ENDED
-      if (!zipEnded && !unzip.writableEnded) {
-        unzip.end();
-      }
+      // a zip cut short fails the reader, saying where
+      reader.end();
       callback();
     },
 
     destroy(error, callback) {
       abort.abort();
-      unzip.destroy();
+      reader.destroy(error ?? new Error("The stream was destroyed"));
       spool.dispose().then(
         () => {
           callback(error);

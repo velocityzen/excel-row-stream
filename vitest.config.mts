@@ -15,6 +15,13 @@ export default defineConfig({
         branches: 90,
         functions: 95,
         lines: 95,
+        // the zip reader reads untrusted bytes: every branch has a test
+        "lib/zip.ts": {
+          statements: 100,
+          branches: 100,
+          functions: 100,
+          lines: 100,
+        },
       },
     },
     projects: [
