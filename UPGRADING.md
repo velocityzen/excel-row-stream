@@ -215,8 +215,8 @@ booleans.
 These now give the right rows or fail with an `Error`. Code that worked
 around them can go.
 
-- A truncated file never settled. It now fails with unzipper's `FILE_ENDED`
-  error.
+- A truncated file never settled. It now fails with an error that says
+  the zip is cut short, and after how many bytes.
 - A zip holding a part twice, such as two copies of a sheet whose names
   differ only in case, gave the rows of both copies. It now fails: readers
   disagree on which copy counts.
@@ -233,8 +233,8 @@ around them can go.
 - A part written in UTF-16 gave no rows. Parts are now read as UTF-8 or
   UTF-16, by their byte order mark or their first bytes.
 - A part whose data was corrupt but still inflated gave rows from the
-  corrupt XML. A part whose data doesn't match the CRC-32 in its header now
-  fails the stream.
+  corrupt XML. A part whose data doesn't match its CRC-32, in its header or
+  in a data descriptor after it, now fails the stream.
 - Bytes after the end of the zip made the parse hang. They are now
   ignored.
 - With more than one matched sheet, the rows of a sheet parsed from a

@@ -23,8 +23,8 @@ import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { getHeapStatistics } from "node:v8";
-import unzipper from "unzipper";
 import { XmlParser } from "../build/esm/xml.js";
+import { ZipReader } from "../build/esm/zip.js";
 
 const { values: args } = parseArgs({
   options: {
@@ -273,40 +273,35 @@ async function parse(input, options = {}) {
 
 const noop = () => {};
 
-// the parts a parser reads; the rest are drained, which unzipper does
-// without inflating them
+// the parts a parser reads; the reader reads past the rest, inflating them
+// as the parser's does, for maxUncompressedBytes
 const PARTS =
   /^xl\/(workbook\.xml|_rels\/workbook\.xml\.rels|styles\.xml|sharedstrings\.xml|worksheets\/[^/]+\.xml)$/i;
 
 /** Unzips the parts a parser reads, and parses them for no-op handlers. */
 async function floor(input) {
-  const unzip = unzipper.Parse();
-  const entries = [];
-  unzip.on("entry", (entry) => {
+  const reader = new ZipReader(async (entry) => {
     if (!PARTS.test(entry.path)) {
-      entries.push(entry.autodrain().promise());
       return;
     }
 
-    entries.push(
-      new Promise((resolve, reject) => {
-        const parser = new XmlParser({
-          onopentag: noop,
-          onclosetag: noop,
-        });
-        entry.on("data", (chunk) => {
-          parser.scan(chunk.toString());
-        });
-        entry.on("end", () => {
-          parser.scanEnd();
-          resolve();
-        });
-        entry.on("error", reject);
-      }),
-    );
+    const parser = new XmlParser({
+      onopentag: noop,
+      onclosetag: noop,
+    });
+    for await (const chunk of entry.open()) {
+      parser.scan(chunk.toString());
+    }
+    parser.scanEnd();
   });
-  await pipeline(Readable.from(input), unzip);
-  await Promise.all(entries);
+
+  for (const chunk of input) {
+    await new Promise((resolve) => {
+      reader.write(chunk, resolve);
+    });
+  }
+  reader.end();
+  await reader.done;
 }
 
 const groups = [];

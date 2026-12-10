@@ -15,6 +15,7 @@ import {
   withDeadline,
   zipParts,
 } from "./support/xlsx.js";
+import { writeZip, type ZipEntrySpec } from "./support/zip.js";
 
 const DEADLINE = 5_000;
 const EMPTY = Buffer.alloc(0);
@@ -66,7 +67,7 @@ describe("broken input settles with an error", () => {
   test("an empty input", async () => {
     await expect(
       withDeadline(parseBytes(new Uint8Array()), DEADLINE),
-    ).rejects.toThrow("FILE_ENDED");
+    ).rejects.toThrow("The file is empty, so it isn't an xlsx file");
   });
 
   test.each([
@@ -151,7 +152,69 @@ describe("broken input settles with an error", () => {
   );
 });
 
+/**
+ * A workbook whose every entry has a signed data descriptor, as streaming
+ * writers give, with a Word document embedded before its parts: a zip whose
+ * entries have descriptors too, so their signatures are in its bytes.
+ */
+function workbookWithEmbeddedDocument(
+  embedding: Pick<ZipEntrySpec, "method" | "level">,
+): Buffer {
+  const document = writeZip([
+    {
+      path: "word/document.xml",
+      data: Buffer.from("<w:p><w:r><w:t>embedded</w:t></w:r></w:p>".repeat(40)),
+      method: "deflated",
+      descriptor: "signed",
+    },
+    {
+      path: "word/media/image1.png",
+      data: Buffer.from(Array.from({ length: 600 }, (_, i) => (i * 37) % 256)),
+      method: "stored",
+      descriptor: "signed",
+    },
+  ]);
+  const parts = buildParts({
+    sheets: [{ name: "Data", data: row(1, `<c r="A1"><v>1</v></c>`) }],
+  });
+
+  return writeZip([
+    {
+      path: "xl/embeddings/Microsoft_Word_Document.docx",
+      data: document,
+      ...embedding,
+      descriptor: "signed",
+    },
+    ...[...parts].map(([path, xml]): ZipEntrySpec => ({
+      path,
+      data: Buffer.from(xml),
+      method: "deflated",
+      descriptor: "signed",
+    })),
+  ]);
+}
+
 describe("input that is fine", () => {
+  // MM-1332: unzipper found where an entry with a data descriptor ends by
+  // looking for the descriptor's signature, so an embedded document cut the
+  // entry short at its own first descriptor, and the rest of the workbook
+  // failed to read. Excel deflates a document it can't compress further in
+  // stored blocks, which hold its bytes as they are.
+  test.each([
+    ["stored", { method: "stored" }],
+    ["deflated in stored blocks", { method: "deflated", level: 0 }],
+    ["deflated", { method: "deflated", level: 6 }],
+  ] as const)("an embedded document, %s", async (_how, embedding) => {
+    const bytes = workbookWithEmbeddedDocument(embedding);
+    for (const chunkSize of [7, 1024, 64 * 1024]) {
+      const rows = await withDeadline(
+        parseBytes(bytes, {}, chunkSize),
+        DEADLINE,
+      );
+      expect(values(rows)).toStrictEqual([[1]]);
+    }
+  });
+
   // Found by the robustness property. A tag cut off in its attributes at the
   // end of the XML is closed without being opened: a cut row emitted the
   // previous row's number again, and a cut first cell wrote to values[-1].
@@ -172,7 +235,7 @@ describe("input that is fine", () => {
     );
   });
 
-  // Found by the QA audit: unzipper acknowledges a write only once it has
+  // Found by the QA audit: unzipper acknowledged a write only once it had
   // taken bytes from it, so an empty chunk stalled the stream for good.
   test.each([
     ["first", (pieces: Buffer[]) => [EMPTY, ...pieces]],

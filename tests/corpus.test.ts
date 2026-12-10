@@ -41,13 +41,14 @@ describe("files that can't be read fail with an Error", () => {
       "exceljs/missing-bits.xlsx",
       "Cell A1 is a shared string, but the workbook has no shared strings part",
     ],
-    // an empty zip, and a Word document
+    // an empty zip
     ["poi/invalid.xlsx", "isn't an xlsx file"],
+    // broken by fuzzers: a Word document whose comments' descriptor gives
+    // 680 bytes for their 685
     [
       "poi/clusterfuzz-testcase-minimized-POIFuzzer-5040805309710336.xlsx",
-      "isn't an xlsx file",
+      "word/comments.xml is corrupt: no data descriptor for its 685 bytes follows them",
     ],
-    // broken by fuzzers
     [
       "poi/clusterfuzz-testcase-minimized-POIXSSFFuzzer-6448258963341312.xlsx",
       "xl/workbook.xml is corrupt: its CRC-32",
@@ -58,11 +59,11 @@ describe("files that can't be read fail with an Error", () => {
     ],
     [
       "poi/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-5636439151607808.xlsx",
-      "FILE_ENDED",
+      "The zip is cut short: it ends after 372 bytes",
     ],
     [
       "poi/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-6594557414080512.xlsx",
-      "invalid signature",
+      "1.xml is corrupt: no data descriptor for its 83 bytes follows them",
     ],
   ])("%s", async (path, message) => {
     await expect(parse(path)).rejects.toThrow(message);

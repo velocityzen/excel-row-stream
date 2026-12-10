@@ -173,9 +173,12 @@ with a schema library such as [zod](https://zod.dev) or
   OLE2 files rather than zips; or a zip that holds no workbook, such as a
   `.docx`. A shared string cell in a workbook without its shared strings
   part fails too, naming the cell: its text is lost.
-  Parts written with a data descriptor, as streaming zip writers do, keep
-  their CRC-32 where the unzipper doesn't read it, and go unchecked. Broken
-  XML gives the rows that can be read from it.
+  The CRC-32 of each part the parser reads is checked wherever the zip
+  keeps it: in the part's header or, as LibreOffice and streaming zip
+  writers give it, in a data descriptor after the part. Parts are stored or deflated, as every xlsx writer saves them:
+  a part the parser reads that is compressed another way fails, as does a
+  zip whose entries are encrypted with a password. Broken XML gives the
+  rows that can be read from it.
 - XML is read without its DTD: XML's five entities and character references
   are decoded, and any other entity stays as written. Parts are read as
   UTF-8 or UTF-16, by their byte order mark or, without one, by how their
