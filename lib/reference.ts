@@ -54,6 +54,15 @@ export function getColumnNumber(reference: string): number {
   return column;
 }
 
+/** The A1-style name of a 1-based column and row: `cellName(28, 7)` is `"AB7"`. */
+export function cellName(column: number, row: number): string {
+  let name = "";
+  for (let n = column; n > 0; n = Math.floor((n - 1) / 26)) {
+    name = String.fromCharCode(A + ((n - 1) % 26)) + name;
+  }
+  return `${name}${row}`;
+}
+
 /** The 1-based row number of a `<row r>` attribute. */
 export function getRowNumber(reference: string): number {
   if (reference.length === 0 || reference.length > 7) {

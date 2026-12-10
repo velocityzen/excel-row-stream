@@ -6,15 +6,27 @@ import { format } from "numfmt";
 import { describe, expect, test } from "vitest";
 import { createRowToRowWithColumnsStream } from "../../lib/compose.js";
 import { compileDateFormat, LAST_DATE } from "../../lib/dates.js";
+import { LruCache } from "../../lib/cache.js";
 import {
   createNumberFormatter,
   FORMAT_CACHE_FORMATS,
   FORMAT_CACHE_LIMIT,
   formatNumber,
+  readDecimal,
 } from "../../lib/format.js";
-import { dropEmptyValues } from "../../lib/helpers.js";
+import {
+  addSecondsToTimeFormat,
+  addSecondsToTimeFormats,
+  dropEmptyValues,
+} from "../../lib/helpers.js";
 import { decodeXString, resolvePartPath } from "../../lib/parts.js";
-import { getColumnNumber, MAX_COLUMNS } from "../../lib/reference.js";
+import {
+  cellName,
+  getColumnNumber,
+  getRowNumber,
+  MAX_COLUMNS,
+  MAX_ROWS,
+} from "../../lib/reference.js";
 import type { RowWithColumns, RowWithValues } from "../../lib/types.js";
 
 import { encodeX, texts } from "./workbook.js";
@@ -292,6 +304,13 @@ describe("createNumberFormatter", () => {
       "1e999",
       "-1",
       "2958466",
+      // read by Number(), but not decimal numbers: kept as text
+      "0x10",
+      " 0X1f ",
+      "0b101",
+      "0o17",
+      "-Infinity",
+      "+Infinity",
     ]),
     gs.floats().map(String),
     gs.integers({ minValue: -1000, maxValue: 3_000_000 }).map(String),
@@ -588,6 +607,261 @@ describe("resolvePartPath", () => {
 
       for (const spelling of spellings) {
         expect(resolvePartPath(spelling), spelling).toBe(path);
+      }
+    });
+  });
+});
+
+describe("cellName", () => {
+  test("names the cell its column and row parse back to", () => {
+    hegel.test((tc) => {
+      const column = tc.draw(
+        gs.integers({ minValue: 1, maxValue: MAX_COLUMNS }),
+        "column",
+      );
+      const row = tc.draw(
+        gs.integers({ minValue: 1, maxValue: MAX_ROWS }),
+        "row",
+      );
+
+      const name = cellName(column, row);
+      expect(name).toBe(`${columnName(column)}${row}`);
+      expect(getColumnNumber(name)).toBe(column);
+      expect(getRowNumber(String(row))).toBe(row);
+    });
+  });
+});
+
+/** A piece of a format code: a time to add seconds to, or anything else. */
+type CodePiece = { time: true; raw: string } | { time: false; raw: string };
+
+/** `h` or `hh`, `m` or `mm`, `s` or `ss`, each letter in either case. */
+function anyCase(letter: string, length: number) {
+  return gs
+    .arrays(gs.booleans(), { minSize: length, maxSize: length })
+    .map((upper) =>
+      upper.map((up) => (up ? letter.toUpperCase() : letter)).join(""),
+    );
+}
+
+const timePieces = gs
+  .tuples(
+    gs.integers({ minValue: 1, maxValue: 3 }).flatMap((n) => anyCase("h", n)),
+    gs.integers({ minValue: 1, maxValue: 2 }).flatMap((n) => anyCase("m", n)),
+    gs.optional(
+      gs.integers({ minValue: 1, maxValue: 3 }).flatMap((n) => anyCase("s", n)),
+    ),
+  )
+  .map(([h, m, s]): CodePiece => ({
+    time: true,
+    raw: s === null ? `${h}:${m}` : `${h}:${m}:${s}`,
+  }));
+
+/** Pieces that are no time of hours and minutes, and stay as they are. */
+const otherPieces = gs
+  .oneOf(
+    gs.sampledFrom([
+      "yyyy",
+      "yy",
+      "d",
+      "dd",
+      "dddd",
+      "mmm",
+      "mmmm",
+      "AM/PM",
+      "am/pm",
+      "A/P",
+      "[h]:mm",
+      "[hh]:mm:ss",
+      "[mm]:ss",
+      "mm:ss",
+      "[$-409]",
+      "[Red]",
+      "0.00",
+      "#,##0",
+      "@",
+      ".000",
+    ]),
+    // text in quotes, which can look like a time
+    gs
+      .text({ maxSize: 8, alphabet: "hHmMsS:;\\ x" })
+      .map((text) => `"${text}"`),
+    // an escaped character
+    gs
+      .sampledFrom(["h", "m", "s", ":", '"', "\\", "x", ";"])
+      .map((char) => `\\${char}`),
+  )
+  .map((raw): CodePiece => ({ time: false, raw }));
+
+/** A code of pieces, with separators that keep the pieces apart. */
+const timeCodes = gs
+  .arrays(
+    gs.tuples(
+      gs.oneOf(timePieces, otherPieces),
+      gs.sampledFrom([" ", "/", "-", ",", ";"]),
+    ),
+    { maxSize: 6 },
+  )
+  .map((pieces) => ({
+    code: pieces.map(([piece, separator]) => piece.raw + separator).join(""),
+    seconds: pieces
+      .map(
+        ([piece, separator]) =>
+          (piece.time ? "hh:mm:ss" : piece.raw) + separator,
+      )
+      .join(""),
+  }));
+
+describe("addSecondsToTimeFormat", () => {
+  test("writes every time of hours and minutes hh:mm:ss, and nothing else", () => {
+    hegel.test((tc) => {
+      const { code, seconds } = tc.draw(timeCodes, "code");
+      expect(addSecondsToTimeFormat(code)).toBe(seconds);
+    });
+  });
+
+  test("is the same again, and doesn't throw, for any code", () => {
+    hegel.test((tc) => {
+      const code = tc.draw(
+        gs.oneOf(
+          timeCodes.map(({ code }) => code),
+          gs.text({ maxSize: 20, alphabet: 'hHmMsS:;"\\[]$-409 AP/.0#@yd' }),
+          gs.text({ maxSize: 20 }),
+        ),
+        "code",
+      );
+      const once = addSecondsToTimeFormat(code);
+      expect(addSecondsToTimeFormat(once)).toBe(once);
+    });
+  });
+
+  test("addSecondsToTimeFormats leaves the styles it is given as they were", () => {
+    hegel.test((tc) => {
+      const codes = tc.draw(
+        gs.arrays(
+          gs.tuples(
+            gs.integers({ minValue: 0, maxValue: 300 }),
+            timeCodes.map(({ code }) => code),
+          ),
+          { maxSize: 6 },
+        ),
+        "codes",
+      );
+      const styles = { formatCodes: new Map(codes), cellXfs: [0] };
+      const before = new Map(styles.formatCodes);
+
+      const added = addSecondsToTimeFormats(styles);
+      expect(styles.formatCodes).toStrictEqual(before);
+      expect([...added.formatCodes]).toStrictEqual(
+        [...before].map(([id, code]) => [id, addSecondsToTimeFormat(code)]),
+      );
+    });
+  });
+});
+
+/** A decimal number as `Number()` reads it, sign, point and exponent optional. */
+const DECIMAL = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+
+describe("readDecimal", () => {
+  test("reads back any finite number, however it is written", () => {
+    hegel.test((tc) => {
+      const value = tc.draw(
+        gs.floats({ allowNan: false, allowInfinity: false }),
+        "value",
+      );
+      const text = tc.draw(
+        gs.sampledFrom([
+          String(value),
+          value.toExponential(),
+          value.toExponential().toUpperCase(),
+          value.toPrecision(17),
+          value < 0 ? String(value) : `+${value}`,
+          ` \t${value}\n `,
+        ]),
+        "text",
+      );
+      // 0 and -0 are one value to a cell
+      expect(readDecimal(text) === value).toBe(true);
+    });
+  });
+
+  test("reads decimal numbers only, and finite ones", () => {
+    hegel.test((tc) => {
+      const text = tc.draw(
+        gs.oneOf(
+          gs.text({
+            maxSize: 12,
+            alphabet: "0123456789+-.eExXbBoO \t\nInfity",
+          }),
+          gs.text({ maxSize: 12 }),
+        ),
+        "text",
+      );
+      const value = Number(text);
+      const expected =
+        text.trim() === ""
+          ? 0
+          : DECIMAL.test(text) && Number.isFinite(value)
+            ? value
+            : undefined;
+      expect(readDecimal(text)).toBe(expected);
+    });
+  });
+
+  test("formatNumber keeps text that isn't a decimal number as it is", () => {
+    hegel.test((tc) => {
+      const text = tc.draw(
+        gs
+          .tuples(
+            gs.sampledFrom(["", " ", "\t"]),
+            gs.sampledFrom(["0x", "0X", "0b", "0B", "0o", "0O"]),
+            gs.text({ minSize: 1, maxSize: 8, alphabet: "0123456789abcdef" }),
+          )
+          .map(([space, prefix, digits]) => space + prefix + digits),
+        "text",
+      );
+      const id = tc.draw(gs.sampledFrom([0, 1, 2, 14, 22, 49]), "format id");
+      expect(formatNumber(text, id, new Map(), false)).toBe(text);
+    });
+  });
+});
+
+describe("LruCache", () => {
+  test("keeps the keys used last, as a list of them does", () => {
+    hegel.test((tc) => {
+      const limit = tc.draw(gs.integers({ minValue: 1, maxValue: 8 }), "limit");
+      const cache = new LruCache<number, string>(limit);
+      // the model: keys, the one used longest ago first
+      let model: [number, string][] = [];
+
+      const steps = tc.draw(
+        gs.arrays(
+          gs.tuples(
+            gs.sampledFrom(["get", "set"] as const),
+            gs.integers({ minValue: 0, maxValue: 12 }),
+            gs.text({ maxSize: 3 }),
+          ),
+          { maxSize: 60 },
+        ),
+        "steps",
+      );
+      for (const [action, key, value] of steps) {
+        const at = model.findIndex(([k]) => k === key);
+        if (action === "get") {
+          const entry = model[at];
+          expect(cache.get(key)).toBe(entry?.[1]);
+          if (entry !== undefined) {
+            model = [...model.filter(([k]) => k !== key), entry];
+          }
+        } else {
+          cache.set(key, value);
+          model = [...model.filter(([k]) => k !== key), [key, value]];
+          if (model.length > limit) {
+            model = model.slice(model.length - limit);
+          }
+        }
+        expect(cache.keys()).toStrictEqual(model.map(([k]) => k));
+        expect(cache.size).toBe(model.length);
       }
     });
   });

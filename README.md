@@ -84,7 +84,9 @@ await pipeline(
 - **`matchSheet`** (required): a `RegExp` tested against each sheet's name,
   as shown on its tab. Only matching sheets are parsed. The `g` and `y` flags
   are ignored. A sheet the workbook doesn't name is matched by its part's
-  file name, such as `sheet1`.
+  file name, such as `sheet1`. Hidden and very hidden sheets are matched
+  like any other: anchor the pattern, such as `/^Orders$/`, so it doesn't
+  also pick a hidden helper sheet such as `Orders (calc)`.
 - **`dropEmptyRows`**: skip rows whose cells are all empty. Default `false`.
 - **`dropEmptyCells`**: drop the empty cells at the end of each row. Default
   `false`.
@@ -93,6 +95,18 @@ await pipeline(
   times without seconds while it stores more, and this library is meant for
   reading the data rather than what Excel shows, as pandas does. Only custom
   formats are changed; Excel gives one to a cell when it infers a time.
+  Every time of hours and minutes changes, in any case, such as `HH:MM`,
+  and in every section of the format; text in quotes, an escaped character
+  and an elapsed time such as `[h]:mm` stay as they are.
+- **`maxUncompressedBytes`**: the most bytes the parser inflates from the
+  zip, all its parts together, those it only reads past too. Past it, the
+  stream fails with a `RangeError`. Default `Infinity`. Set it when the
+  file comes from someone you don't trust: see
+  [Untrusted files](#untrusted-files).
+
+Options are checked when the stream is made: a wrong one, such as a string
+for `matchSheet`, throws a `TypeError` that names it, and `parseExcelRows`
+rejects with it before it opens the file.
 
 ## Rows
 
@@ -122,6 +136,7 @@ tell them apart.
 | Boolean                                                                   | `true` or `false`                                                |
 | Error                                                                     | the error's text, such as `"#DIV/0!"`                            |
 | ISO 8601 date (`t="d"`, written by some tools)                            | the date as stored, such as `"2023-05-01T00:00:00"`              |
+| Text in a numeric cell, or a number that isn't decimal, such as `0x1F`    | the text, as stored                                              |
 | No value                                                                  | `null`                                                           |
 
 Formula cells give their last calculated value. Numbers are formatted with
@@ -142,24 +157,57 @@ with a schema library such as [zod](https://zod.dev) or
   texts, in memory. Rows are emitted as they are parsed.
 - An xlsx file is a zip, read from start to end. Excel writes the sheets
   before the shared strings and styles needed to read them, so a matched
-  sheet that comes first is written to a private temporary directory under
-  `os.tmpdir()` and parsed when the zip is done. Each file is removed once
-  its sheet is parsed, and the directory when the stream ends or is
+  sheet that comes first is kept until the zip is done, and parsed then.
+  Such sheets are kept in memory while all of them together take up to
+  8 MiB; a sheet that would take them past that is written to a private
+  temporary directory under `os.tmpdir()`. Each sheet is let go once it is
+  parsed, and the directory is removed when the stream ends or is
   destroyed. Sheets that `matchSheet` rejects are skipped without being
-  written, as long as the workbook's list of sheets comes before them in
-  the zip, as Excel writes it.
+  kept, as long as the workbook's list of sheets comes before them in the
+  zip, as Excel writes it.
 - A truncated file, a part whose data doesn't match its CRC-32, a part
   that's in the zip twice, or a cell past column `XFD` or row 1,048,576
   fails the stream with an `Error`. So does a file that isn't an xlsx
-  workbook: a password-protected workbook or an `.xls` file, which are OLE2
-  files rather than zips, or a zip that holds no workbook, such as a
-  `.docx`.
+  workbook: a file that isn't a zip at all, which the error says by its
+  first bytes; a password-protected workbook or an `.xls` file, which are
+  OLE2 files rather than zips; or a zip that holds no workbook, such as a
+  `.docx`. A shared string cell in a workbook without its shared strings
+  part fails too, naming the cell: its text is lost.
   Parts written with a data descriptor, as streaming zip writers do, keep
   their CRC-32 where the unzipper doesn't read it, and go unchecked. Broken
   XML gives the rows that can be read from it.
 - XML is read without its DTD: XML's five entities and character references
-  are decoded, and any other entity stays as written.
+  are decoded, and any other entity stays as written. Parts are read as
+  UTF-8 or UTF-16, by their byte order mark or, without one, by how their
+  first bytes spell `<?`, as XML has it.
 - Destroying the stream stops the parsing and removes the temporary files.
+
+## Untrusted files
+
+An xlsx file is a zip, and a small zip can inflate to gigabytes: a "zip
+bomb" a few kilobytes long can keep the parser busy for minutes and fill
+the temporary directory with a sheet it keeps for later. When the files
+come from users, set `maxUncompressedBytes` to the most a real file of
+yours inflates to, with room to spare:
+
+```ts
+import { parseExcelRows } from "excel-row-stream";
+
+await parseExcelRows({
+  file: "./upload.xlsx",
+  matchSheet: /^Orders$/,
+  // a 50 MB spreadsheet inflates to about 500 MB of XML
+  maxUncompressedBytes: 512 * 1024 * 1024,
+  onRow(row) {
+    console.log(row.values);
+  },
+});
+```
+
+The stream then fails with a `RangeError` as soon as the parts inflate past
+the limit, and removes its temporary files. Limit the size of the upload
+itself, and the time a parse may take, in your server as well: the limit
+bounds the work a file can cause, not the size of the file.
 
 ## Performance
 

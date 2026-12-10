@@ -8,6 +8,7 @@ import { MAX_COLUMNS, MAX_ROWS } from "../../lib/reference.js";
 import { fixture, zipParts } from "../support/xlsx.js";
 import { privateTmpdir } from "./tmpdir.js";
 import {
+  chunkSizes,
   drawParse,
   drawWorkbook,
   parse,
@@ -303,12 +304,15 @@ async function checkSettles(tc: TestCase, bytes: Uint8Array): Promise<void> {
       dropEmptyCells: tc.draw(gs.booleans(), "dropEmptyCells"),
     },
     {
-      chunkSize: tc.draw(
-        gs.oneOf(gs.integers({ minValue: 1, maxValue: 512 }), gs.just(65_536)),
-        "chunk size",
-      ),
+      chunkSizes: tc.draw(chunkSizes, "chunk sizes"),
       slow: tc.draw(gs.booleans(), "slow consumer"),
       deadline: 5_000,
+      internals: {
+        spoolMemory: tc.draw(
+          gs.oneOf(gs.just(undefined), gs.just(0)),
+          "spool memory",
+        ),
+      },
     },
   );
 

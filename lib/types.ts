@@ -13,7 +13,10 @@ export interface RowWithColumns {
 export type RowAsObject = Record<string, unknown>;
 
 export interface WorkbookStreamOptions {
-  /** Only sheets whose name matches are parsed. */
+  /**
+   * Only sheets whose name matches are parsed. Every sheet's name is tested,
+   * hidden sheets' included.
+   */
   matchSheet: RegExp;
   /** Show seconds in custom time formats. Defaults to `true`. */
   alwaysAddSecondsToCustomTimeFormat?: boolean;
@@ -21,17 +24,24 @@ export interface WorkbookStreamOptions {
   dropEmptyRows?: boolean;
   /** Drop the empty cells at the end of each row. */
   dropEmptyCells?: boolean;
+  /**
+   * The most bytes the parser inflates from the zip, all its parts
+   * together: past it, the stream fails with a `RangeError`. This bounds the
+   * memory, disk and time a file can take. Defaults to `Infinity`; set it
+   * when the file comes from someone you don't trust.
+   */
+  maxUncompressedBytes?: number;
 }
 
 /** @internal */
-export interface WorkBookInfo {
+export interface WorkbookInfo {
   /** sheet name by relationship id */
   sheetNames: Map<string, string>;
   date1904: boolean;
 }
 
 /** @internal */
-export interface WorkBookRels {
+export interface WorkbookRels {
   /** relationship id by normalized zip path */
   parts: Map<string, string>;
   /** normalized zip paths of the worksheet parts */
@@ -43,7 +53,7 @@ export interface WorkBookRels {
 }
 
 /** @internal */
-export interface WorkBookStyles {
+export interface WorkbookStyles {
   /** custom number format codes by number format id */
   formatCodes: Map<number, string>;
   /** number format id of each cell format, by cell style index */
@@ -51,4 +61,4 @@ export interface WorkBookStyles {
 }
 
 /** @internal */
-export type WorkBookSharedStrings = string[];
+export type WorkbookSharedStrings = string[];

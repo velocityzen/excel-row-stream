@@ -1,5 +1,6 @@
 import { format, getFormatDateInfo, getFormatFromId } from "numfmt";
 
+import { LruCache } from "./cache.js";
 import { compileDateFormat, type DateFormat } from "./dates.js";
 
 // Excel's built-in number formats are ids 0 to 81. numfmt maps any other id
@@ -21,10 +22,49 @@ const OPTIONS = {
   throws: true,
 };
 
+const ZERO = 48;
+const LOWER_X = 120;
+const LOWER_B = 98;
+const LOWER_O = 111;
+
+/**
+ * Whether `Number()` would read the text as a `0x`, `0b` or `0o` integer,
+ * the only forms it reads that aren't decimal but for `Infinity`.
+ */
+function isPrefixedInteger(text: string): boolean {
+  let trimmed = text;
+  const first = text.charCodeAt(0);
+  if (first !== ZERO) {
+    // printable ASCII but 0: a sign, a digit or a point, not a prefix
+    if (first > 32 && first < 128) {
+      return false;
+    }
+    trimmed = text.trim();
+    if (trimmed.charCodeAt(0) !== ZERO) {
+      return false;
+    }
+  }
+
+  // lowercase, for X, B and O
+  const letter = trimmed.charCodeAt(1) | 0x20;
+  return letter === LOWER_X || letter === LOWER_B || letter === LOWER_O;
+}
+
+/**
+ * The number a numeric cell's text holds, if it is a decimal number, with an
+ * optional sign, point and exponent, and whitespace around it, that is
+ * finite. Undefined for anything else: `0x10`, `Infinity` or `1e400`.
+ * Empty text is 0, as it is to `Number()`.
+ */
+export function readDecimal(text: string): number | undefined {
+  const value = Number(text);
+  return Number.isFinite(value) && !isPrefixedInteger(text) ? value : undefined;
+}
+
 /**
  * The value of a numeric cell: a number, or a string when the cell's number
  * format is not General (dates, times, percentages, fixed decimals, text).
- * Text that isn't a number is returned as it is.
+ * Text that isn't a decimal number is returned as it is.
  */
 export function formatNumber(
   text: string,
@@ -36,8 +76,8 @@ export function formatNumber(
     return null;
   }
 
-  const value = Number(text);
-  if (Number.isNaN(value)) {
+  const value = readDecimal(text);
+  if (value === undefined) {
     return text;
   }
 
@@ -118,21 +158,26 @@ function formatWithNumfmt(code: string, value: number): string {
   return format(code, value, OPTIONS);
 }
 
-// compiled date formats by code, for every sheet: null for a code that
-// isn't one
-const dateFormats = new Map<string, DateFormat | null>();
-const DATE_FORMATS_LIMIT = 256;
+/** The most compiled date formats kept for all sheets together. */
+export const DATE_FORMATS_LIMIT = 256;
 
-function getDateFormat(code: string): DateFormat | null {
+// compiled date formats by code, for every sheet: null for a code that
+// isn't one. Codes used last stay: streams parsing at once share it.
+const dateFormats = new LruCache<string, DateFormat | null>(DATE_FORMATS_LIMIT);
+
+/** @internal The compiled date format of a code, or null for a code of none. */
+export function getDateFormat(code: string): DateFormat | null {
   let dateFormat = dateFormats.get(code);
   if (dateFormat === undefined) {
-    if (dateFormats.size >= DATE_FORMATS_LIMIT) {
-      dateFormats.clear();
-    }
     dateFormat = compileDateFormat(code, formatWithNumfmt) ?? null;
     dateFormats.set(code, dateFormat);
   }
   return dateFormat;
+}
+
+/** @internal The codes the date format cache holds, oldest first, for tests. */
+export function cachedDateFormatCodes(): string[] {
+  return dateFormats.keys();
 }
 
 /**
@@ -186,9 +231,14 @@ export function createNumberFormatter(
       states.set(numberFormatId, state);
     }
 
-    // "" and whitespace are 0 to Number(): formatNumber makes them null
+    // "" and whitespace are 0 to Number(): formatNumber makes them null; and
+    // text that isn't a decimal number stays text
     const value = Number(text);
-    if (Number.isNaN(value) || (value === 0 && text.trim() === "")) {
+    if (
+      !Number.isFinite(value) ||
+      (value === 0 && text.trim() === "") ||
+      isPrefixedInteger(text)
+    ) {
       return formatNumber(text, numberFormatId, formatCodes, date1904);
     }
     if (state === GENERAL) {

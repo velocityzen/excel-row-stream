@@ -37,4 +37,17 @@ export default defineConfig(
       },
     ],
   },
+  {
+    // budgets for the library: the hot paths that pass them, the XML tag
+    // scanners and the compiled date writer, say why where they do
+    files: ["lib/**/*.ts"],
+    rules: {
+      complexity: ["error", 20],
+      "max-depth": ["error", 4],
+      "max-lines-per-function": [
+        "error",
+        { max: 240, skipBlankLines: true, skipComments: true },
+      ],
+    },
+  },
 );

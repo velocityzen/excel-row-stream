@@ -10,11 +10,17 @@ import {
 } from "../../lib/index.js";
 import { MAX_COLUMNS, MAX_ROWS } from "../../lib/reference.js";
 import {
+  createExcelWorkbookStream,
+  type WorkbookStreamInternals,
+} from "../../lib/workbook.js";
+import {
   buildParts,
-  chunks,
+  chunksOf,
   escapeXml,
+  PART_ENCODINGS,
   styles as stylesXml,
   withDeadline,
+  type PartEncoding,
   type ZipOptions,
 } from "../support/xlsx.js";
 
@@ -196,11 +202,21 @@ const BUILT_IN_FORMATS = [
 const LAST_BUILT_IN_FORMAT = 81;
 
 /**
- * Custom format codes, and what they become with seconds added: the first
- * `h:mm`, with or without seconds, becomes `hh:mm:ss`.
+ * Custom format codes, and what they become with seconds added: every time
+ * of hours and minutes, `h:mm` with or without seconds, in any case and in
+ * any section, becomes `hh:mm:ss`; text in quotes or after a backslash, and
+ * elapsed times, stay as they are.
  */
 const CUSTOM_FORMATS = [
   { code: "0.000", seconds: "0.000" },
+  { code: "HH:MM", seconds: "hh:mm:ss" },
+  { code: "H:MM AM/PM", seconds: "hh:mm:ss AM/PM" },
+  { code: "[$-409]H:MM;@", seconds: "[$-409]hh:mm:ss;@" },
+  { code: "MM/DD/YY HH:MM", seconds: "MM/DD/YY hh:mm:ss" },
+  { code: "h:mm;h:mm", seconds: "hh:mm:ss;hh:mm:ss" },
+  { code: 'h:mm" to "h:mm', seconds: 'hh:mm:ss" to "hh:mm:ss' },
+  { code: '"h:mm "h:mm', seconds: '"h:mm "hh:mm:ss' },
+  { code: "h\\:mm", seconds: "h\\:mm" },
   { code: "yyyy-mm-dd", seconds: "yyyy-mm-dd" },
   { code: "h:mm", seconds: "hh:mm:ss" },
   { code: "hh:mm", seconds: "hh:mm:ss" },
@@ -263,7 +279,8 @@ const stylesModels: gs.PrintableGenerator<StylesModel> = gs.composite((tc) => {
   );
 
   return {
-    present: tc.draw(gs.weightedBooleans(0.9)),
+    // without styles, the rels name none: a sheet needn't wait for them
+    present: tc.draw(gs.weightedBooleans(0.75)),
     custom,
     cellXfs: tc.draw(gs.arrays(formatIds, { minSize: 1, maxSize: 12 })),
   };
@@ -374,6 +391,27 @@ const ROW_EXTRAS = [
 ];
 const CELL_EXTRAS = ['cm="1"', 'vm="1"', 'ph="1"'];
 
+/**
+ * Text `Number()` reads as a number that isn't a decimal one, or that isn't
+ * finite: the parser keeps it as text.
+ */
+const nonDecimals = gs.oneOf(
+  gs.sampledFrom(["Infinity", "-Infinity", "+Infinity", "1e400", "-1e309"]),
+  gs
+    .tuples(
+      gs.sampledFrom(["", " ", "\t", "\n"]),
+      gs.sampledFrom(["0x", "0X", "0b", "0B", "0o", "0O"]),
+      gs.text({ minSize: 1, maxSize: 8, alphabet: "0123456789abcdefABCDEF" }),
+    )
+    .map(([space, prefix, digits]) => `${space}${prefix}${digits}${space}`),
+);
+
+/**
+ * A decimal number as `Number()` reads it: digits, an optional sign, point
+ * and exponent, and whitespace around it.
+ */
+const DECIMAL = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+
 export type Cell =
   | {
       type: "number";
@@ -410,10 +448,14 @@ function numberText(tc: TestCase): string {
       "precision",
       "plus",
       "text",
+      "nondecimal",
     ] as const),
   );
   if (style === "text") {
     return tc.draw(rawTexts);
+  }
+  if (style === "nondecimal") {
+    return tc.draw(nonDecimals);
   }
 
   const value = tc.draw(numbers);
@@ -447,8 +489,13 @@ const isoDates = gs.composite((tc) => {
   return `${date}T${int(0, 23)}:${int(0, 59)}:${int(0, 59)}${fraction}${zone}`;
 });
 
-function drawCell(tc: TestCase, styles: StylesModel, strings: number): Cell {
-  const types = [
+function drawCell(
+  tc: TestCase,
+  styles: StylesModel,
+  strings: number,
+  shared: boolean,
+): Cell {
+  const all = [
     "number",
     "number",
     "shared",
@@ -459,6 +506,7 @@ function drawCell(tc: TestCase, styles: StylesModel, strings: number): Cell {
     "date",
     "empty",
   ] as const;
+  const types = shared ? all : all.filter((type) => type !== "shared");
   // styles past the end of cellXfs are General
   const style = () =>
     tc.draw(
@@ -545,6 +593,8 @@ export interface RowModel {
 
 export interface SheetModel {
   name: string;
+  /** the sheet's `state`: hidden sheets are parsed as any other */
+  state: "visible" | "hidden" | "veryHidden" | null;
   rows: RowModel[];
   /** where the sheet is in the zip, and how the workbook's rels point at it */
   location: "standard" | "custom" | "absolute" | "dotted";
@@ -629,6 +679,11 @@ export interface WorkbookModel {
   strings: StringItem[];
   /** whether the shared strings part is written when no cell uses it */
   sharedStringsPart: boolean;
+  /**
+   * whether the shared strings part is left out of the zip, though the rels
+   * name it: a sheet with a shared string cell then fails
+   */
+  dropSharedStrings: boolean;
   styles: StylesModel;
   date1904: boolean;
   /** how text is written */
@@ -641,10 +696,20 @@ export interface ParseModel {
   options: WorkbookStreamOptions;
   /** the sheets `matchSheet` picks, by index */
   selected: number[];
-  chunkSize: number;
+  /** the sizes of the chunks the bytes come in, in turn: 0 is an empty chunk */
+  chunkSizes: number[];
   /** a consumer that yields to the event loop for each row, so backpressure builds */
   slow: boolean;
-  zip: { order: string[]; stored: string[]; descriptors: boolean };
+  /** how many bytes of spooled sheets the parser keeps in memory: 0 spools to disk */
+  spoolMemory: number | undefined;
+  /** bytes after the end of the zip, which the parser ignores */
+  trailing: Uint8Array;
+  zip: {
+    order: string[];
+    stored: string[];
+    descriptors: boolean;
+    encoding: PartEncoding;
+  };
 }
 
 export interface Drawn {
@@ -662,6 +727,8 @@ export function drawWorkbook(
 ): WorkbookModel {
   const strings = tc.draw(gs.arrays(stringItems, { maxSize: 10 }), "strings");
   const styles = tc.draw(stylesModels, "styles");
+  // without shared string cells, the zip may have no shared strings part
+  const shared = tc.draw(gs.weightedBooleans(0.75), "shared string cells");
 
   const names = tc.draw(
     gs.arrays(sheetNames, {
@@ -680,7 +747,9 @@ export function drawWorkbook(
     );
     let last = 0;
     for (let r = 0; r < count; r++) {
-      const row = drawRow(tc, last, () => drawCell(tc, styles, strings.length));
+      const row = drawRow(tc, last, () =>
+        drawCell(tc, styles, strings.length, shared),
+      );
       if (row === undefined) {
         break;
       }
@@ -690,6 +759,9 @@ export function drawWorkbook(
 
     return {
       name,
+      state: tc.draw(
+        gs.sampledFrom([null, "visible", "hidden", "veryHidden"] as const),
+      ),
       rows,
       location: tc.draw(
         gs.sampledFrom(["standard", "custom", "absolute", "dotted"] as const),
@@ -701,6 +773,7 @@ export function drawWorkbook(
     sheets,
     strings,
     sharedStringsPart: tc.draw(gs.booleans()),
+    dropSharedStrings: tc.draw(gs.weightedBooleans(0.05)),
     styles,
     date1904: tc.draw(gs.booleans()),
     text: {
@@ -785,12 +858,13 @@ function usesSharedStrings(model: WorkbookModel): boolean {
 
 /** The parts of the workbook's xlsx, by zip path. */
 export function workbookParts(model: WorkbookModel): Map<string, string> {
-  return buildParts({
+  const parts = buildParts({
     sheets: model.sheets.map((sheet, i) => {
       const file =
         sheet.location === "custom" ? `data_${i + 1}` : `sheet${i + 1}`;
       return {
         name: sheet.name,
+        state: sheet.state ?? undefined,
         data: sheetXml(sheet, model),
         path: `xl/worksheets/${file}.xml`,
         target:
@@ -818,7 +892,36 @@ export function workbookParts(model: WorkbookModel): Map<string, string> {
     date1904: model.date1904,
     prefix: model.prefix ? "x:" : undefined,
   });
+
+  if (model.dropSharedStrings) {
+    parts.delete(SHARED_STRINGS);
+  }
+  return parts;
 }
+
+const SHARED_STRINGS = "xl/sharedStrings.xml";
+
+/**
+ * Chunk sizes: one size, or sizes taken in turn, with empty chunks among
+ * them; one byte at a time; and one chunk for the lot.
+ */
+export const chunkSizes: gs.PrintableGenerator<number[]> = gs.oneOf(
+  gs
+    .oneOf(
+      gs.integers({ minValue: 1, maxValue: 64 }),
+      gs.integers({ minValue: 65, maxValue: 4096 }),
+      gs.just(65_536),
+    )
+    .map((size) => [size]),
+  gs
+    .tuples(
+      gs.arrays(gs.integers({ minValue: 0, maxValue: 512 }), { maxSize: 6 }),
+      gs.integers({ minValue: 1, maxValue: 512 }),
+    )
+    .map(([sizes, size]) => [...sizes, size]),
+  gs.just([0, 1]),
+  gs.just([1]),
+);
 
 /** How to zip and parse a workbook: the part order, options and chunk size. */
 export function drawParse(
@@ -849,21 +952,44 @@ export function drawParse(
         ) ?? undefined,
     },
     selected,
-    chunkSize: tc.draw(
-      gs.oneOf(
-        gs.integers({ minValue: 1, maxValue: 64 }),
-        gs.integers({ minValue: 65, maxValue: 4096 }),
-        gs.just(65_536),
-      ),
-      "chunk size",
-    ),
+    chunkSizes: tc.draw(chunkSizes, "chunk sizes"),
     slow: tc.draw(gs.booleans(), "slow consumer"),
+    spoolMemory: tc.draw(
+      gs.oneOf(
+        gs.just(undefined),
+        gs.just(0),
+        gs.integers({ minValue: 1, maxValue: 4096 }),
+      ),
+      "spool memory",
+    ),
+    trailing: tc.draw(
+      gs.oneOf(gs.just(new Uint8Array()), gs.binary({ maxSize: 300 })),
+      "bytes after the zip",
+    ),
     zip: {
-      order: tc.draw(gs.permutations(paths), "zip order"),
+      order: drawOrder(tc, paths),
       stored: tc.draw(gs.subsequences(paths), "stored parts"),
       descriptors: tc.draw(gs.booleans(), "data descriptors"),
+      encoding: tc.draw(
+        gs.oneOf(gs.just("utf8" as const), gs.sampledFrom(PART_ENCODINGS)),
+        "part encoding",
+      ),
     },
   };
+}
+
+const METADATA = ["xl/workbook.xml", "xl/_rels/workbook.xml.rels"];
+
+/**
+ * The order of the zip's parts: any order, or the workbook and its rels
+ * first, as Excel writes them, so the parser knows the sheets' names.
+ */
+function drawOrder(tc: TestCase, paths: string[]): string[] {
+  if (!tc.draw(gs.booleans(), "workbook and rels first")) {
+    return tc.draw(gs.permutations(paths), "zip order");
+  }
+  const rest = paths.filter((path) => !METADATA.includes(path));
+  return [...METADATA, ...tc.draw(gs.permutations(rest), "zip order")];
 }
 
 export function zipOptions(parse: ParseModel): ZipOptions {
@@ -871,7 +997,68 @@ export function zipOptions(parse: ParseModel): ZipOptions {
     order: () => parse.zip.order,
     level: (path) => (parse.zip.stored.includes(path) ? 0 : 6),
     descriptors: parse.zip.descriptors,
+    encoding: () => parse.zip.encoding,
   };
+}
+
+/**
+ * The zip paths of the sheets the parser spools, by the zip order: a sheet
+ * that comes before the workbook or its rels, which name it; and a sheet to
+ * parse that comes before the styles or the shared strings, when the rels
+ * name them, as they do when the zip holds them.
+ */
+export function expectedSpooled(
+  model: WorkbookModel,
+  parts: Map<string, string>,
+  parse: ParseModel,
+): string[] {
+  // the rels name a part the zip was written with, though it was then dropped
+  const named = {
+    styles: model.styles.present,
+    strings: usesSharedStrings(model) || model.sharedStringsPart,
+  };
+
+  const seen = new Set<string>();
+  const spooled: string[] = [];
+  const sheetPaths = [...parts.keys()].filter((path) =>
+    path.startsWith("xl/worksheets/"),
+  );
+  for (const path of parse.zip.order) {
+    const index = sheetPaths.indexOf(path);
+    if (index !== -1) {
+      const namesKnown =
+        seen.has("xl/workbook.xml") && seen.has("xl/_rels/workbook.xml.rels");
+      const ready =
+        (seen.has("xl/styles.xml") || !named.styles) &&
+        (seen.has(SHARED_STRINGS) || !named.strings);
+      if (!namesKnown || (parse.selected.includes(index) && !ready)) {
+        spooled.push(path.toLowerCase());
+      }
+    }
+    seen.add(path);
+  }
+  return spooled;
+}
+
+/**
+ * The message the parser should fail with, if any: a sheet it parses has a
+ * shared string cell, and the zip has no shared strings.
+ */
+export function expectedError(
+  model: WorkbookModel,
+  parse: ParseModel,
+): string | undefined {
+  if (!model.dropSharedStrings) {
+    return undefined;
+  }
+  const shared = parse.selected.some((i) =>
+    model.sheets[i]?.rows.some((row) =>
+      row.cells.some(({ cell }) => cell.type === "shared"),
+    ),
+  );
+  return shared
+    ? "is a shared string, but the workbook has no shared strings part"
+    : undefined;
 }
 
 // ---------------------------------------------------------------- oracle
@@ -883,12 +1070,13 @@ function cellValue(
 ): unknown {
   switch (cell.type) {
     case "number": {
-      // no number is null; text that isn't one is kept as it is
+      // no number is null; text that isn't a finite decimal number is
+      // kept as it is
       if (cell.text.trim() === "") {
         return null;
       }
-      const value = Number(cell.text);
-      if (Number.isNaN(value)) {
+      const value = DECIMAL.test(cell.text) ? Number(cell.text) : NaN;
+      if (!Number.isFinite(value)) {
         return cell.text;
       }
       const format = formatOf(model.styles, cell.style, addSeconds);
@@ -948,6 +1136,14 @@ export interface Outcome {
   error?: unknown;
 }
 
+export interface ParseSettings {
+  chunkSizes?: readonly number[];
+  slow?: boolean;
+  deadline?: number;
+  /** settings for the parser that only tests use */
+  internals?: WorkbookStreamInternals;
+}
+
 /**
  * Parses the bytes in chunks and waits until the parser has closed, so its
  * temporary files are gone; rejects if that takes longer than `deadline`.
@@ -955,10 +1151,18 @@ export interface Outcome {
 export async function parse(
   bytes: Uint8Array,
   options: WorkbookStreamOptions,
-  { chunkSize = 65_536, slow = false, deadline = 10_000 } = {},
+  {
+    chunkSizes = [65_536],
+    slow = false,
+    deadline = 10_000,
+    internals,
+  }: ParseSettings = {},
 ): Promise<Outcome> {
   const rows: RowWithValues[] = [];
-  const parser = createExcelParserStream(options);
+  const parser =
+    internals === undefined
+      ? createExcelParserStream(options)
+      : createExcelWorkbookStream(options, internals);
   // not events.once, which rejects when the parser emits an error
   const closed = new Promise((resolve) => parser.once("close", resolve));
 
@@ -966,7 +1170,7 @@ export async function parse(
   try {
     await withDeadline(
       pipeline(
-        Readable.from(chunks(bytes, chunkSize)),
+        Readable.from(chunksOf(bytes, chunkSizes)),
         parser,
         new Writable({
           objectMode: true,

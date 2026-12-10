@@ -39,6 +39,8 @@ export interface SheetSpec {
   path?: string;
   /** the relationship target, `worksheets/sheet<n>.xml` by default */
   target?: string;
+  /** the sheet's `state`, such as `hidden`; none by default */
+  state?: string;
 }
 
 export interface WorkbookSpec {
@@ -65,6 +67,34 @@ export interface ZipOptions {
    * the data rather than in its header, as streaming zip writers do
    */
   descriptors?: boolean;
+  /** each entry's encoding, UTF-8 without a byte order mark by default */
+  encoding?: (path: string) => PartEncoding;
+}
+
+/** How a part's text is written: UTF-8 or UTF-16, with a byte order mark or not. */
+export type PartEncoding =
+  "utf8" | "utf8-bom" | "utf16le" | "utf16le-bom" | "utf16be" | "utf16be-bom";
+
+export const PART_ENCODINGS: readonly PartEncoding[] = [
+  "utf8",
+  "utf8-bom",
+  "utf16le",
+  "utf16le-bom",
+  "utf16be",
+  "utf16be-bom",
+];
+
+/**
+ * The bytes of text in an encoding. UTF-16 without a byte order mark is told
+ * by the `<?` it starts with, so the text should start with one.
+ */
+export function encodeText(text: string, encoding: PartEncoding): Buffer {
+  const bom = encoding.endsWith("-bom") ? "\uFEFF" : "";
+  if (encoding.startsWith("utf8")) {
+    return Buffer.from(bom + text, "utf8");
+  }
+  const bytes = Buffer.from(bom + text, "utf16le");
+  return encoding.startsWith("utf16be") ? bytes.swap16() : bytes;
 }
 
 export function styles({
@@ -104,6 +134,8 @@ export function buildParts(spec: WorkbookSpec): Map<string, string> {
     path: sheet.path ?? `xl/worksheets/sheet${i + 1}.xml`,
     target: sheet.target ?? `worksheets/sheet${i + 1}.xml`,
   }));
+  const state = (sheet: SheetSpec) =>
+    sheet.state === undefined ? "" : ` state="${escapeXml(sheet.state)}"`;
 
   const relationships = sheets.map(
     (sheet) =>
@@ -120,7 +152,7 @@ export function buildParts(spec: WorkbookSpec): Map<string, string> {
       `<sheets>${sheets
         .map(
           (sheet, i) =>
-            `<sheet name="${escapeXml(sheet.name)}" sheetId="${i + 1}" r:id="${sheet.id}"/>`,
+            `<sheet name="${escapeXml(sheet.name)}" sheetId="${i + 1}"${state(sheet)} r:id="${sheet.id}"/>`,
         )
         .join("")}</sheets></workbook>`,
   );
@@ -178,14 +210,35 @@ export function buildParts(spec: WorkbookSpec): Map<string, string> {
   return parts;
 }
 
+/** A part's bytes in an encoding, its XML declaration saying which. */
+export function encodePart(xml: string, encoding: PartEncoding): Uint8Array {
+  if (encoding === "utf8") {
+    return strToU8(xml);
+  }
+  return encodeText(
+    encoding.startsWith("utf16")
+      ? xml.replace('encoding="UTF-8"', 'encoding="UTF-16"')
+      : xml,
+    encoding,
+  );
+}
+
 export function zipParts(
   parts: Map<string, string>,
-  { order, level = () => 6, descriptors = false }: ZipOptions = {},
+  {
+    order,
+    level = () => 6,
+    descriptors = false,
+    encoding = () => "utf8",
+  }: ZipOptions = {},
 ): Uint8Array {
   const paths = order ? order([...parts.keys()]) : [...parts.keys()];
   const entries = paths.flatMap((path) => {
     const xml = parts.get(path);
-    return xml === undefined ? [] : [{ path, data: strToU8(xml) }];
+    if (xml === undefined) {
+      return [];
+    }
+    return [{ path, data: encodePart(xml, encoding(path)) }];
   });
 
   if (!descriptors) {
@@ -250,9 +303,26 @@ export function row(index: number, cells: string): string {
 
 /** Splits a buffer into chunks, to exercise parsing across chunk edges. */
 export function chunks(bytes: Uint8Array, size = 64 * 1024): Buffer[] {
+  return chunksOf(bytes, [size]);
+}
+
+/**
+ * Splits a buffer into chunks of the sizes, taken in turn: a size of 0 is an
+ * empty chunk, as a source may write. One size at least must be more than 0.
+ */
+export function chunksOf(
+  bytes: Uint8Array,
+  sizes: readonly number[],
+): Buffer[] {
+  if (!sizes.some((size) => size > 0)) {
+    throw new RangeError("One chunk size at least must be more than 0");
+  }
   const out: Buffer[] = [];
-  for (let start = 0; start < bytes.length; start += size) {
+  let start = 0;
+  for (let i = 0; start < bytes.length; i = (i + 1) % sizes.length) {
+    const size = sizes[i] ?? 0;
     out.push(Buffer.from(bytes.subarray(start, start + size)));
+    start += size;
   }
   return out;
 }

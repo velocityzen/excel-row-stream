@@ -5,9 +5,15 @@ import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { createExcelParserStream, parseExcelRows } from "../lib/index.js";
-import { Spool } from "../lib/spool.js";
+import { parseExcelRows } from "../lib/index.js";
+import { Spool, type Spooled } from "../lib/spool.js";
+import type { RowWithValues, WorkbookStreamOptions } from "../lib/types.js";
 import {
+  createExcelWorkbookStream,
+  type WorkbookStreamInternals,
+} from "../lib/workbook.js";
+import {
+  buildParts,
   buildWorkbook,
   chunks,
   excelOrder,
@@ -17,7 +23,29 @@ import {
   sheetsFirst,
   sheetsLast,
   values,
+  zipParts,
 } from "./support/xlsx.js";
+
+/** Parses with the settings only tests use. */
+async function parseWith(
+  bytes: Uint8Array,
+  internals: WorkbookStreamInternals,
+  options: Partial<WorkbookStreamOptions> = {},
+): Promise<RowWithValues[]> {
+  const rows: RowWithValues[] = [];
+  await pipeline(
+    Readable.from(chunks(bytes)),
+    createExcelWorkbookStream({ matchSheet: /.*/, ...options }, internals),
+    new Writable({
+      objectMode: true,
+      write(row: RowWithValues, _encoding, callback) {
+        rows.push(row);
+        callback();
+      },
+    }),
+  );
+  return rows;
+}
 
 function cell(value: number): string {
   return row(1, `<c r="A1"><v>${value}</v></c>`);
@@ -78,6 +106,21 @@ describe("matchSheet", () => {
         ),
       ).toStrictEqual([[value]]);
     }
+  });
+
+  test("hidden sheets are matched as any other", async () => {
+    const bytes = buildWorkbook({
+      sheets: [
+        { name: "Shown", data: cell(1) },
+        { name: "Hidden", data: cell(2), state: "hidden" },
+        { name: "VeryHidden", data: cell(3), state: "veryHidden" },
+      ],
+    });
+
+    expect(values(await parseBytes(bytes))).toStrictEqual([[1], [2], [3]]);
+    expect(
+      values(await parseBytes(bytes, { matchSheet: /Hidden/ })),
+    ).toStrictEqual([[2], [3]]);
   });
 
   test("names a sheet the workbook doesn't list by its file", async () => {
@@ -148,29 +191,143 @@ describe("temporary files", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
-  const spooledWorkbook = buildWorkbook({
+  const spooledParts = buildParts({
     sheets: [
       { name: "Wanted", data: cell(1) },
       { name: "Skipped", data: cell(2) },
     ],
     sharedStrings: ["s"],
-    order: excelOrder,
   });
+  // the sheets come before the shared strings, which come last
+  const spooledWorkbook = zipParts(spooledParts, { order: excelOrder });
 
-  test("sheets that come before the shared strings are spooled, and removed", async () => {
+  /** The kinds of what the stream spooled: memory or file. */
+  async function spooledKinds(write: {
+    mock: { results: { value: unknown }[] };
+  }): Promise<string[]> {
+    const spooled = await Promise.all(
+      write.mock.results.map(({ value }) => value as Promise<Spooled>),
+    );
+    return spooled.map(({ kind }) => kind);
+  }
+
+  test("small sheets that come early are kept in memory", async () => {
     const write = vi.spyOn(Spool.prototype, "write");
     expect(values(await parseBytes(spooledWorkbook))).toStrictEqual([[1], [2]]);
-    expect(write).toHaveBeenCalledTimes(2);
+    expect(await spooledKinds(write)).toStrictEqual(["memory", "memory"]);
+    expect(await readdir(directory)).toStrictEqual([]);
+  });
+
+  test("sheets past the memory budget go to files, which are removed", async () => {
+    const write = vi.spyOn(Spool.prototype, "write");
+    const spooled: string[] = [];
+    const rows = await parseWith(spooledWorkbook, {
+      spoolMemory: 0,
+      onSpool: (path) => spooled.push(path),
+    });
+    expect(values(rows)).toStrictEqual([[1], [2]]);
+    expect(spooled).toStrictEqual([
+      "xl/worksheets/sheet1.xml",
+      "xl/worksheets/sheet2.xml",
+    ]);
+    expect(await spooledKinds(write)).toStrictEqual(["file", "file"]);
+    expect(await readdir(directory)).toStrictEqual([]);
+  });
+
+  test("a sheet that would pass the budget goes to a file, the first stays", async () => {
+    const write = vi.spyOn(Spool.prototype, "write");
+    const big = row(1, `<c r="A1"><v>${"1".repeat(600)}</v></c>`);
+    const bytes = buildWorkbook({
+      sheets: [
+        { name: "Small", data: cell(1) },
+        { name: "Big", data: big },
+      ],
+      sharedStrings: ["s"],
+      order: excelOrder,
+    });
+
+    await parseWith(bytes, { spoolMemory: 400 });
+    expect(await spooledKinds(write)).toStrictEqual(["memory", "file"]);
     expect(await readdir(directory)).toStrictEqual([]);
   });
 
   test("sheets that matchSheet rejects are never spooled", async () => {
     const write = vi.spyOn(Spool.prototype, "write");
     expect(
-      values(await parseBytes(spooledWorkbook, { matchSheet: /^Wanted$/ })),
+      values(
+        await parseWith(
+          spooledWorkbook,
+          { spoolMemory: 0 },
+          { matchSheet: /^Wanted$/ },
+        ),
+      ),
     ).toStrictEqual([[1]]);
     expect(write).toHaveBeenCalledTimes(1);
     expect(await readdir(directory)).toStrictEqual([]);
+  });
+
+  test("fail the stream when the directory can't be made", async () => {
+    process.env.TMPDIR = join(directory, "missing", "deeper");
+    await expect(
+      parseWith(spooledWorkbook, { spoolMemory: 0 }),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  test("a failure to remove them doesn't keep the stream from closing", async () => {
+    vi.spyOn(Spool.prototype, "dispose").mockRejectedValue(
+      new Error("can't remove"),
+    );
+    const broken = spooledWorkbook.subarray(0, spooledWorkbook.length - 30);
+    const parser = createExcelWorkbookStream(
+      { matchSheet: /.*/ },
+      { spoolMemory: 0 },
+    );
+
+    await expect(
+      pipeline(
+        Readable.from(chunks(broken)),
+        parser,
+        new Writable({
+          objectMode: true,
+          write(_row, _encoding, callback) {
+            callback();
+          },
+        }),
+      ),
+    ).rejects.not.toThrow("can't remove");
+    if (!parser.closed) {
+      await once(parser, "close");
+    }
+    expect(parser.destroyed).toBe(true);
+  });
+
+  test("are removed when the zip inflates past maxUncompressedBytes", async () => {
+    // a byte short: the last part, after the sheets are in files, passes it
+    const total = [...spooledParts.values()].reduce(
+      (sum, xml) => sum + Buffer.byteLength(xml),
+      0,
+    );
+    const write = vi.spyOn(Spool.prototype, "write");
+    await expect(
+      parseWith(
+        spooledWorkbook,
+        { spoolMemory: 0 },
+        { maxUncompressedBytes: total - 1 },
+      ),
+    ).rejects.toThrow(
+      `The zip inflates to more than ${total - 1} bytes, the maxUncompressedBytes limit, in xl/sharedStrings.xml`,
+    );
+    expect(await spooledKinds(write)).toStrictEqual(["file", "file"]);
+    expect(await readdir(directory)).toStrictEqual([]);
+
+    // and a limit the parts fit parses
+    expect(
+      await parseWith(
+        spooledWorkbook,
+        { spoolMemory: 0 },
+        { maxUncompressedBytes: total },
+      ),
+    ).toHaveLength(2);
   });
 
   test("are removed when onRow throws", async () => {
@@ -187,7 +344,10 @@ describe("temporary files", () => {
   });
 
   test("are removed when the consumer destroys the stream", async () => {
-    const parser = createExcelParserStream({ matchSheet: /.*/ });
+    const parser = createExcelWorkbookStream(
+      { matchSheet: /.*/ },
+      { spoolMemory: 0 },
+    );
     await expect(
       pipeline(
         Readable.from(chunks(spooledWorkbook)),
@@ -209,7 +369,7 @@ describe("temporary files", () => {
 
   test("are removed when the zip is broken", async () => {
     const broken = spooledWorkbook.subarray(0, spooledWorkbook.length - 30);
-    await expect(parseBytes(broken)).rejects.toThrow();
+    await expect(parseWith(broken, { spoolMemory: 0 })).rejects.toThrow();
     expect(await readdir(directory)).toStrictEqual([]);
   });
 });

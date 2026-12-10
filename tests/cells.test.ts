@@ -1,11 +1,14 @@
 import { describe, expect, test } from "vitest";
 import {
+  buildParts,
   buildWorkbook,
   parseBytes,
   row,
   sheetsFirst,
   styles,
+  PART_ENCODINGS,
   values,
+  zipParts,
 } from "./support/xlsx.js";
 
 function sheet(data: string) {
@@ -68,6 +71,59 @@ describe("cell values", () => {
       [null, null, null, null, null, 2],
     ]);
   });
+
+  test("a shared string with no shared strings part fails, naming the cell", async () => {
+    const bytes = buildWorkbook({
+      ...sheet(
+        row(1, `<c r="A1"><v>1</v></c>`) +
+          row(2, `<c r="A2"><v>2</v></c><c r="AB2" t="s"><v>0</v></c>`),
+      ),
+    });
+
+    await expect(parseBytes(bytes)).rejects.toThrow(
+      "Cell AB2 is a shared string, but the workbook has no shared strings part",
+    );
+  });
+
+  test("so does one whose part the rels name, but the zip doesn't hold", async () => {
+    const parts = buildParts({
+      ...sheet(row(1, `<c t="s"><v>0</v></c>`)),
+      sharedStrings: ["lost"],
+    });
+    parts.delete("xl/sharedStrings.xml");
+
+    await expect(parseBytes(zipParts(parts))).rejects.toThrow(
+      "Cell A1 is a shared string, but the workbook has no shared strings part",
+    );
+  });
+
+  test("a workbook with no shared strings part reads its other cells", async () => {
+    const bytes = buildWorkbook(
+      sheet(row(1, `<c r="A1"><v>1</v></c><c r="B1" t="s"/>`)),
+    );
+
+    expect(values(await parseBytes(bytes))).toStrictEqual([[1, null]]);
+  });
+
+  test.each(PART_ENCODINGS)(
+    "reads a workbook whose parts are %s",
+    async (encoding) => {
+      const parts = buildParts({
+        ...sheet(
+          row(
+            1,
+            `<c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>ü😀</t></is></c><c r="C1"><v>1.5</v></c>`,
+          ),
+        ),
+        sharedStrings: ["é€"],
+      });
+      const bytes = zipParts(parts, { encoding: () => encoding });
+
+      expect(values(await parseBytes(bytes, {}, 3))).toStrictEqual([
+        ["é€", "ü😀", 1.5],
+      ]);
+    },
+  );
 
   test("a shared string index past the end is an empty string", async () => {
     const bytes = buildWorkbook({

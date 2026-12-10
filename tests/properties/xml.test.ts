@@ -3,6 +3,7 @@ import * as gs from "@hegeldev/hegel/generators";
 import { Readable } from "node:stream";
 import { describe, expect, test } from "vitest";
 import { parseXml } from "../../lib/xml.js";
+import { encodeText, PART_ENCODINGS } from "../support/xlsx.js";
 import {
   eventCollector,
   keepText,
@@ -30,6 +31,16 @@ function elementNames(nodes: readonly XmlNode[]): string[] {
       ? [localName(node.name), ...elementNames(node.children)]
       : [],
   );
+}
+
+/** The events without a U+FEFF that starts the text before any markup. */
+function withoutBom(events: XmlEvent[]): XmlEvent[] {
+  const [first, ...rest] = events;
+  if (first?.[0] !== "text" || !first[1].startsWith("\uFEFF")) {
+    return events;
+  }
+  const text = first[1].slice(1);
+  return text === "" ? rest : [["text", text], ...rest];
 }
 
 /** Every close closes the innermost open element, and every open closes. */
@@ -65,7 +76,31 @@ describe("XmlParser", () => {
 
       const { handler, events } = eventCollector();
       await parseXml(Readable.from(chunks), handler, { allText: true });
-      expect(events).toStrictEqual(expectedEvents(nodes));
+      // U+FEFF at the start of UTF-8 is its byte order mark
+      expect(events).toStrictEqual(withoutBom(expectedEvents(nodes)));
+    });
+  });
+
+  test("reads UTF-8 and UTF-16, with a byte order mark or without, cut anywhere", async () => {
+    await hegel.testAsync(async (tc) => {
+      const nodes = tc.draw(xmlDocuments(false), "document");
+      const encoding = tc.draw(gs.sampledFrom(PART_ENCODINGS), "encoding");
+      let xml = writeXml(tc, nodes);
+      let expected = expectedEvents(nodes);
+      if (encoding === "utf16le" || encoding === "utf16be") {
+        // UTF-16 without a byte order mark is told by the `<?` it starts
+        // with; an instruction isn't reported
+        xml = `<?xml version="1.0" encoding="UTF-16"?>${xml}`;
+      } else if (encoding === "utf8") {
+        // U+FEFF at the start of UTF-8 is its byte order mark
+        expected = withoutBom(expected);
+      }
+      const bytes = encodeText(xml, encoding);
+      const chunks = cut(bytes, drawCuts(tc, bytes.length));
+
+      const { handler, events } = eventCollector();
+      await parseXml(Readable.from(chunks), handler, { allText: true });
+      expect(events).toStrictEqual(expected);
     });
   });
 

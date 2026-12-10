@@ -14,7 +14,12 @@ code compiles unchanged. What changed is what some rows contain:
 - line breaks in text are `\n`, never `\r\n`;
 - `createRowToRowWithColumnsStream` takes its header from the first row it
   receives, whatever its number;
-- text in a numeric cell is returned as text;
+- text in a numeric cell is returned as text, and so is a number written
+  in hex, binary or octal, or as `Infinity`;
+- `alwaysAddSecondsToCustomTimeFormat` adds seconds to every time in a
+  format, in any case and every section;
+- options are checked when the stream is made, and a wrong one throws a
+  `TypeError`;
 - files that used to hang or crash now fail with an `Error`, and some that
   lost rows now give them all. So do files that aren't workbooks, which
   gave no rows;
@@ -74,12 +79,14 @@ await parseExcelRows({
 2.x sent every cell that wasn't text through number formatting, which ended
 in `parseFloat`. 3.0.0 reads each cell type:
 
-| Cell                                      | 2.x    | 3.0.0                   |
-| ----------------------------------------- | ------ | ----------------------- |
-| `<c t="b"><v>1</v></c>`                   | `1`    | `true`                  |
-| `<c t="b"><v>0</v></c>`                   | `0`    | `false`                 |
-| `<c t="d"><v>2023-05-01T00:00:00</v></c>` | `2023` | `"2023-05-01T00:00:00"` |
-| `<c><v>12abc</v></c>`                     | `12`   | `"12abc"`               |
+| Cell                                      | 2.x        | 3.0.0                   |
+| ----------------------------------------- | ---------- | ----------------------- |
+| `<c t="b"><v>1</v></c>`                   | `1`        | `true`                  |
+| `<c t="b"><v>0</v></c>`                   | `0`        | `false`                 |
+| `<c t="d"><v>2023-05-01T00:00:00</v></c>` | `2023`     | `"2023-05-01T00:00:00"` |
+| `<c><v>12abc</v></c>`                     | `12`       | `"12abc"`               |
+| `<c><v>0x1F</v></c>`                      | `0`        | `"0x1F"`                |
+| `<c><v>Infinity</v></c>`                  | `Infinity` | `"Infinity"`            |
 
 Excel writes `t="d"` and numeric cells with text in them rarely, if ever;
 booleans are common.
@@ -168,6 +175,41 @@ now becomes the header, with names such as `"null"`.
 **Instead:** use `dropEmptyRows: true`, and drop the rows above the header
 before this stream.
 
+## Seconds in custom time formats
+
+With `alwaysAddSecondsToCustomTimeFormat`, on by default, 2.x changed the
+first `h:mm` of a custom format, in lowercase, to `hh:mm:ss`. 3.0.0 changes
+every time of hours and minutes, in any case and in every section, and
+leaves text in quotes and escaped characters alone:
+
+| Custom format   | 2.x               | 3.0.0               |
+| --------------- | ----------------- | ------------------- |
+| `HH:MM`         | `HH:MM`           | `hh:mm:ss`          |
+| `[$-409]H:MM;@` | `[$-409]H:MM;@`   | `[$-409]hh:mm:ss;@` |
+| `h:mm;h:mm`     | `hh:mm:ss;h:mm`   | `hh:mm:ss;hh:mm:ss` |
+| `"h:mm "h:mm`   | `"hh:mm:ss "h:mm` | `"h:mm "hh:mm:ss`   |
+
+**Spot it:** code that parses times from such columns as `HH:mm`.
+
+**Instead:** parse `HH:mm:ss`, or pass
+`alwaysAddSecondsToCustomTimeFormat: false` to get the times as Excel shows
+them.
+
+## Options are checked
+
+2.x took any options and failed later, if at all: a string for
+`matchSheet` failed with `matchSheet.test is not a function` once the first
+sheet arrived, and `dropEmptyRows: "false"` dropped empty rows. 3.0.0
+checks the options when the stream is made, and throws a `TypeError` that
+names the wrong one; `parseExcelRows` rejects with it before it opens the
+file.
+
+**Spot it:** options built from configuration or user input, such as a
+sheet name read from a form.
+
+**Instead:** make the `RegExp` yourself, escaping the name, and pass real
+booleans.
+
 ## Files that hung, crashed or lost rows
 
 These now give the right rows or fail with an `Error`. Code that worked
@@ -178,10 +220,18 @@ around them can go.
 - A zip holding a part twice, such as two copies of a sheet whose names
   differ only in case, gave the rows of both copies. It now fails: readers
   disagree on which copy counts.
-- A password-protected workbook or an `.xls` file failed with unzipper's
+- A file that isn't a zip failed with unzipper's `invalid signature`, and
+  now with an error that says it isn't a zip, and shows its first bytes. A
+  password-protected workbook or an `.xls` file failed with
   `invalid signature: 0xe011cfd0`, and now with an error that says it is an
   OLE2 file. An empty zip, or a zip that holds no workbook, such as a
   `.docx`, gave no rows and no error, and now fails.
+- A chunk of no bytes, which some sources write, made the parse hang for
+  good. It is now skipped.
+- A shared string cell in a workbook without its shared strings part gave
+  `""`, losing the text without an error. It now fails, naming the cell.
+- A part written in UTF-16 gave no rows. Parts are now read as UTF-8 or
+  UTF-16, by their byte order mark or their first bytes.
 - A part whose data was corrupt but still inflated gave rows from the
   corrupt XML. A part whose data doesn't match the CRC-32 in its header now
   fails the stream.
@@ -216,9 +266,14 @@ one of the above, or a check that compares a sheet's row count with what
 2.x wrote every sheet that came before the shared strings to a temporary
 file, matched or not, with the `tmp` package, and kept parsing after the
 stream was destroyed. 3.0.0 skips sheets that `matchSheet` rejects when it
-already knows their names, writes the rest to one private directory under
-`os.tmpdir()`, named `excel-row-stream-` and a random suffix, and removes it
-when the stream ends or is destroyed.
+already knows their names, and keeps the rest in memory while they take up
+to 8 MiB together. A sheet past that goes to one private directory under
+`os.tmpdir()`, named `excel-row-stream-` and a random suffix, which is
+removed when the stream ends or is destroyed.
+
+A zip that inflates to far more than it is, a "zip bomb", could fill that
+directory. The new `maxUncompressedBytes` option fails the stream once the
+parts inflate past it; see the README's "Untrusted files".
 
 **Spot it:** code that cleans up `tmp-*` files after a parse.
 

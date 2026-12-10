@@ -1,29 +1,46 @@
 import { Readable } from "node:stream";
 import { describe, expect, test } from "vitest";
+import { LruCache } from "../lib/cache.js";
 import {
+  cachedDateFormatCodes,
   createNumberFormatter,
+  DATE_FORMATS_LIMIT,
   FORMAT_CACHE_FORMATS,
   FORMAT_CACHE_LIMIT,
   formatNumber,
+  getDateFormat,
+  readDecimal,
 } from "../lib/format.js";
 import {
+  addSecondsToTimeFormat,
   addSecondsToTimeFormats,
   dropEmptyValues,
   isEmptyRow,
   toError,
 } from "../lib/helpers.js";
 import {
+  fileName,
+  isReady,
+  partKind,
+  sheetAction,
+  spooledSheetName,
+  type Known,
+} from "../lib/plan.js";
+import {
   decodeXString,
   isTrue,
-  parseWorkBookInfo,
-  parseWorkBookRels,
+  parseWorkbookInfo,
+  parseWorkbookRels,
   resolvePartPath,
 } from "../lib/parts.js";
 import {
+  cellName,
   getColumnNumber,
   getRowNumber,
   MAX_COLUMNS,
 } from "../lib/reference.js";
+import { Spool } from "../lib/spool.js";
+import type { WorkbookRels } from "../lib/types.js";
 
 function columnName(column: number): string {
   let name = "";
@@ -96,15 +113,14 @@ describe("helpers", () => {
   });
 
   test("addSecondsToTimeFormats", () => {
-    const styles = addSecondsToTimeFormats({
-      formatCodes: new Map([
-        [164, "h:mm AM/PM"],
-        [165, "mm/dd/yyyy hh:mm"],
-        [166, "[h]:mm"],
-        [167, "0.00"],
-      ]),
-      cellXfs: [],
-    });
+    const formatCodes = new Map([
+      [164, "h:mm AM/PM"],
+      [165, "mm/dd/yyyy hh:mm"],
+      [166, "[h]:mm"],
+      [167, "0.00"],
+    ]);
+    const given = { formatCodes, cellXfs: [] };
+    const styles = addSecondsToTimeFormats(given);
 
     expect([...styles.formatCodes.values()]).toStrictEqual([
       "hh:mm:ss AM/PM",
@@ -112,6 +128,34 @@ describe("helpers", () => {
       "[h]:mm",
       "0.00",
     ]);
+    // the styles given are left as they were
+    expect(given.formatCodes).toBe(formatCodes);
+    expect(formatCodes.get(164)).toBe("h:mm AM/PM");
+  });
+
+  test.each([
+    // any case: Excel writes HH:MM too
+    ["HH:MM", "hh:mm:ss"],
+    ["H:MM AM/PM", "hh:mm:ss AM/PM"],
+    ["[$-409]H:MM;@", "[$-409]hh:mm:ss;@"],
+    ["MM/DD/YY HH:MM", "MM/DD/YY hh:mm:ss"],
+    // every section, and every time in one
+    ["h:mm;h:mm", "hh:mm:ss;hh:mm:ss"],
+    ['h:mm" to "h:mm', 'hh:mm:ss" to "hh:mm:ss'],
+    // with seconds already
+    ["h:mm:ss", "hh:mm:ss"],
+    ["h:mm:ss.000", "hh:mm:ss.000"],
+    ["hhh:mm:sss", "hh:mm:ss"],
+    // text in quotes or escaped, elapsed times and minutes alone stay
+    ['"h:mm "h:mm', '"h:mm "hh:mm:ss'],
+    ["h\\:mm", "h\\:mm"],
+    ["[h]:mm", "[h]:mm"],
+    ["mm:ss", "mm:ss"],
+    ["h:mmmm", "h:mmmm"],
+    ["0.00", "0.00"],
+    ["", ""],
+  ])("addSecondsToTimeFormat(%j) is %j", (code, seconds) => {
+    expect(addSecondsToTimeFormat(code)).toBe(seconds);
   });
 
   test("toError", () => {
@@ -124,6 +168,195 @@ describe("helpers", () => {
       },
     };
     expect(toError(hostile).cause).toBe(hostile);
+  });
+});
+
+describe("readDecimal", () => {
+  test.each([
+    ["1", 1],
+    ["-1.5", -1.5],
+    ["+.5", 0.5],
+    ["1.", 1],
+    ["1e3", 1000],
+    ["1E-3", 0.001],
+    [" 42 ", 42],
+    ["\t-0\n", -0],
+    ["", 0],
+    ["0x10", undefined],
+    ["0X1f", undefined],
+    [" 0b101 ", undefined],
+    ["0o17", undefined],
+    ["Infinity", undefined],
+    ["-Infinity", undefined],
+    ["1e400", undefined],
+    ["1_000", undefined],
+    ["abc", undefined],
+    ["05", 5],
+  ])("readDecimal(%j) is %j", (text, value) => {
+    expect(readDecimal(text)).toBe(value);
+  });
+
+  test("formatNumber keeps text that isn't a decimal number", () => {
+    for (const text of ["0x10", "0b1", "0o7", "Infinity", "1e999"]) {
+      expect(formatNumber(text, 0, new Map(), false)).toBe(text);
+      expect(createNumberFormatter(new Map(), false)(text, 0)).toBe(text);
+      expect(createNumberFormatter(new Map(), false)(text, 14)).toBe(text);
+    }
+  });
+});
+
+describe("cellName", () => {
+  test.each([
+    [1, 1, "A1"],
+    [26, 2, "Z2"],
+    [27, 3, "AA3"],
+    [28, 7, "AB7"],
+    [702, 1, "ZZ1"],
+    [703, 1, "AAA1"],
+    [16_384, 1_048_576, "XFD1048576"],
+  ])("column %i, row %i is %s", (column, row, name) => {
+    expect(cellName(column, row)).toBe(name);
+  });
+});
+
+describe("LruCache", () => {
+  test("drops the key used longest ago", () => {
+    const cache = new LruCache<string, number>(2);
+    cache.set("a", 1);
+    cache.set("b", 2);
+    expect(cache.get("a")).toBe(1);
+    cache.set("c", 3);
+
+    expect(cache.keys()).toStrictEqual(["a", "c"]);
+    expect(cache.get("b")).toBeUndefined();
+    expect(cache.size).toBe(2);
+  });
+
+  test("setting a key again makes it the newest", () => {
+    const cache = new LruCache<string, number>(2);
+    cache.set("a", 1);
+    cache.set("b", 2);
+    cache.set("a", 3);
+    cache.set("c", 4);
+
+    expect(cache.keys()).toStrictEqual(["a", "c"]);
+    expect(cache.get("a")).toBe(3);
+  });
+
+  test("holds undefined and null values", () => {
+    const cache = new LruCache<string, null | undefined>(2);
+    cache.set("a", null);
+    expect(cache.get("a")).toBeNull();
+    expect(cache.keys()).toStrictEqual(["a"]);
+  });
+
+  test.each([0, -1, 1.5, NaN])("a limit of %d is a RangeError", (limit) => {
+    expect(() => new LruCache(limit)).toThrow(RangeError);
+  });
+
+  test("the date format cache keeps the codes used last", () => {
+    getDateFormat("yyyy-mm-dd");
+    for (let i = 0; i < DATE_FORMATS_LIMIT; i++) {
+      getDateFormat(`yyyy-mm-dd "${i}"`);
+      // a code used again and again stays, as the codes of a busy sheet do
+      getDateFormat("yyyy-mm-dd");
+    }
+
+    const codes = cachedDateFormatCodes();
+    expect(codes).toHaveLength(DATE_FORMATS_LIMIT);
+    expect(codes.at(-1)).toBe("yyyy-mm-dd");
+    expect(codes).not.toContain('yyyy-mm-dd "0"');
+    expect(getDateFormat("0.00")).toBeNull();
+  });
+});
+
+describe("plan", () => {
+  function rels(parts: Partial<WorkbookRels> = {}): WorkbookRels {
+    return {
+      parts: new Map([["xl/worksheets/sheet1.xml", "rId1"]]),
+      worksheets: new Set(["xl/worksheets/sheet1.xml"]),
+      ...parts,
+    };
+  }
+  const info = {
+    sheetNames: new Map([["rId1", "Data"]]),
+    date1904: false,
+  };
+  const sheet = "xl/worksheets/sheet1.xml";
+  const all = () => true;
+
+  test("partKind", () => {
+    expect(partKind("xl/workbook.xml")).toBe("workbook");
+    expect(partKind("xl/_rels/workbook.xml.rels")).toBe("rels");
+    expect(partKind("xl/styles.xml")).toBe("styles");
+    expect(partKind("xl/sharedstrings.xml")).toBe("sharedStrings");
+    expect(partKind("xl/worksheets/sheet1.xml")).toBe("worksheet");
+    expect(partKind("xl/worksheets/_rels/sheet1.xml.rels")).toBe("other");
+    expect(partKind("docprops/app.xml")).toBe("other");
+
+    // parts the rels point at, wherever they are
+    const custom = rels({
+      styles: "xl/s.xml",
+      sharedStrings: "xl/strings.xml",
+      worksheets: new Set(["xl/data/one.xml"]),
+    });
+    expect(partKind("xl/s.xml", custom)).toBe("styles");
+    expect(partKind("xl/strings.xml", custom)).toBe("sharedStrings");
+    expect(partKind("xl/data/one.xml", custom)).toBe("worksheet");
+  });
+
+  test("isReady: parsed, or known not to exist", () => {
+    const none: Known = { styles: false, sharedStrings: false };
+    expect(isReady("styles", none)).toBe(false);
+    expect(isReady("styles", { ...none, styles: true })).toBe(true);
+    // the rels list the parts, and no styles
+    expect(isReady("styles", { ...none, rels: rels() })).toBe(true);
+    // the rels name styles, which haven't come yet
+    expect(
+      isReady("styles", { ...none, rels: rels({ styles: "xl/styles.xml" }) }),
+    ).toBe(false);
+    // rels without relationship types say nothing
+    expect(
+      isReady("sharedStrings", {
+        ...none,
+        rels: rels({ worksheets: new Set() }),
+      }),
+    ).toBe(false);
+  });
+
+  test("sheetAction", () => {
+    const ready: Known = {
+      info,
+      rels: rels(),
+      styles: true,
+      sharedStrings: true,
+    };
+    expect(sheetAction(sheet, all, ready)).toBe("parse");
+    expect(sheetAction(sheet, () => false, ready)).toBe("skip");
+    // the name isn't known yet
+    expect(sheetAction(sheet, all, { ...ready, info: undefined })).toBe(
+      "spool",
+    );
+    expect(sheetAction(sheet, () => false, { ...ready, rels: undefined })).toBe(
+      "spool",
+    );
+    // the shared strings come later
+    expect(
+      sheetAction(sheet, all, {
+        ...ready,
+        rels: rels({ sharedStrings: "xl/sharedstrings.xml" }),
+        sharedStrings: false,
+      }),
+    ).toBe("spool");
+  });
+
+  test("spooledSheetName: the workbook's name, or the file's", () => {
+    const known: Known = { styles: false, sharedStrings: false };
+    expect(spooledSheetName(sheet, { ...known, info, rels: rels() })).toBe(
+      "Data",
+    );
+    expect(spooledSheetName(sheet, known)).toBe("sheet1");
+    expect(fileName("xl/worksheets/data.xml")).toBe("data");
   });
 });
 
@@ -155,7 +388,7 @@ describe("parts", () => {
   });
 
   test("a sheet's relationship, under r: or another prefix", async () => {
-    const info = await parseWorkBookInfo(
+    const info = await parseWorkbookInfo(
       Readable.from([
         `<x:workbook><x:workbookPr date1904="true"/><x:sheets>` +
           `<x:sheet name="A" rel:id="rId1"/>` +
@@ -174,7 +407,7 @@ describe("parts", () => {
   });
 
   test("a relationship without an Id or a Target is skipped", async () => {
-    const rels = await parseWorkBookRels(
+    const rels = await parseWorkbookRels(
       Readable.from([
         `<Relationships>` +
           `<Relationship Type="x/worksheet" Target="worksheets/a.xml"/>` +
@@ -355,5 +588,27 @@ describe("createNumberFormatter", () => {
       }
     }
     expect(format("20064", 14)).toBe("12/6/1954");
+  });
+});
+
+describe("Spool", () => {
+  test("a sheet that passes the budget goes to a file whole", async () => {
+    const spool = new Spool(5);
+    const pieces = ["abc", "def", "gh"].map((text) => Buffer.from(text));
+    const spooled = await spool.write(Readable.from(pieces));
+
+    expect(spooled.kind).toBe("file");
+    expect(spool.held).toBe(0);
+    const back = (await spool.read(spooled).toArray()) as Buffer[];
+    expect(Buffer.concat(back).toString()).toBe("abcdefgh");
+    await spool.dispose();
+  });
+
+  test("takes no new files once disposed", async () => {
+    const spool = new Spool(0);
+    await spool.dispose();
+    await expect(
+      spool.write(Readable.from([Buffer.from("x")])),
+    ).rejects.toThrow("The spool was disposed: it takes no new files");
   });
 });

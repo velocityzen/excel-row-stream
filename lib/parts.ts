@@ -1,9 +1,9 @@
 import type { Readable } from "node:stream";
 import type {
-  WorkBookInfo,
-  WorkBookRels,
-  WorkBookSharedStrings,
-  WorkBookStyles,
+  WorkbookInfo,
+  WorkbookRels,
+  WorkbookSharedStrings,
+  WorkbookStyles,
 } from "./types.js";
 import { parseXml, type XmlAttributes } from "./xml.js";
 
@@ -68,15 +68,15 @@ export function resolvePartPath(target: string, base = "xl/"): string {
   return segments.join("/").toLowerCase();
 }
 
-export function emptyWorkBookStyles(): WorkBookStyles {
+export function emptyWorkbookStyles(): WorkbookStyles {
   return { formatCodes: new Map(), cellXfs: [] };
 }
 
-export async function parseWorkBookInfo(
+export async function parseWorkbookInfo(
   source: Readable,
   signal?: AbortSignal,
-): Promise<WorkBookInfo> {
-  const info: WorkBookInfo = { sheetNames: new Map(), date1904: false };
+): Promise<WorkbookInfo> {
+  const info: WorkbookInfo = { sheetNames: new Map(), date1904: false };
 
   await parseXml(
     source,
@@ -99,11 +99,11 @@ export async function parseWorkBookInfo(
   return info;
 }
 
-export async function parseWorkBookRels(
+export async function parseWorkbookRels(
   source: Readable,
   signal?: AbortSignal,
-): Promise<WorkBookRels> {
-  const rels: WorkBookRels = { parts: new Map(), worksheets: new Set() };
+): Promise<WorkbookRels> {
+  const rels: WorkbookRels = { parts: new Map(), worksheets: new Set() };
 
   await parseXml(
     source,
@@ -143,11 +143,11 @@ function toNumberFormatId(value: string | undefined): number {
   return Number.isInteger(id) && id >= 0 ? id : 0;
 }
 
-export async function parseWorkBookStyles(
+export async function parseWorkbookStyles(
   source: Readable,
   signal?: AbortSignal,
-): Promise<WorkBookStyles> {
-  const styles = emptyWorkBookStyles();
+): Promise<WorkbookStyles> {
+  const styles = emptyWorkbookStyles();
   // numFmt also appears in differential formats (dxf), and xf in cell style
   // formats: only the ones in numFmts and cellXfs apply to cells
   let inNumFmts = false;
@@ -261,11 +261,11 @@ export function createStringItemCollector() {
   };
 }
 
-export async function parseWorkBookSharedStrings(
+export async function parseWorkbookSharedStrings(
   source: Readable,
   signal?: AbortSignal,
-): Promise<WorkBookSharedStrings> {
-  const strings: WorkBookSharedStrings = [];
+): Promise<WorkbookSharedStrings> {
+  const strings: WorkbookSharedStrings = [];
   const item = createStringItemCollector();
   let inItem = false;
 

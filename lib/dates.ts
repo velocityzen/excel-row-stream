@@ -160,6 +160,191 @@ const CHECKS = [
   2_958_464.99999,
 ];
 
+// tokens written as they are
+const LITERAL_TOKENS = new Set([
+  "STRING",
+  "ESCAPED",
+  "CHAR",
+  "SLASH",
+  "COMMA",
+  "POINT",
+  "PAREN",
+  "DIGIT",
+  "CURRENCY",
+]);
+
+/** A code read into the pieces a compiled format writes. */
+class Reader {
+  readonly pieces: Piece[] = [];
+  readonly chunks: Chunk[] = [];
+  /** how many pieces show a part of the date or time */
+  dates = 0;
+  locale = "";
+  clock = 24;
+
+  add(kind: number, pad = false, text = ""): Piece {
+    // literals next to each other are one
+    const last = this.pieces.at(-1);
+    if (kind === LITERAL && last?.kind === LITERAL) {
+      last.text += text;
+      return last;
+    }
+    const piece = { kind, pad, text };
+    this.pieces.push(piece);
+    return piece;
+  }
+
+  addDate(kind: number, pad: boolean, unit: number): Chunk {
+    const chunk = {
+      piece: this.add(kind, pad),
+      unit,
+      used: false,
+      indeterminate: false,
+    };
+    this.chunks.push(chunk);
+    this.dates++;
+    return chunk;
+  }
+
+  /** Reads a token: false for one a compiled format can't write. */
+  read({ type, value }: Token): boolean {
+    if (LITERAL_TOKENS.has(type)) {
+      this.add(LITERAL, false, value);
+      return true;
+    }
+
+    switch (type) {
+      case "DATETIME":
+        return this.readDate(value.toLowerCase());
+      case "AMPM":
+        this.clock = 12;
+        this.add(value === "A/P" ? SHORT_AM_PM : AM_PM);
+        this.dates++;
+        return true;
+      case "LOCALE":
+        if (this.locale !== "" || !isLocaleOnly(value)) {
+          return false;
+        }
+        this.locale = `[$${value}]`;
+        return true;
+      case "SPACE":
+      case "SKIP":
+        this.add(LITERAL, false, " ");
+        return true;
+      case "MINUS":
+      case "PLUS":
+        this.add(type === "MINUS" ? NEGATIVE : POSITIVE);
+        return true;
+      case "FILL":
+      case "COLOR":
+        // nothing to write
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** Reads a date token, lowercased: false for eras and Buddhist years. */
+  readDate(name: string): boolean {
+    const length = name.length;
+    switch (name[0]) {
+      case "y":
+        this.addDate(length <= 2 ? SHORT_YEAR : YEAR, false, UNIT_OTHER);
+        return true;
+      case "d":
+      case "a":
+        if (name === "d" || name === "dd") {
+          this.addDate(DAY_OF_MONTH, length === 2, UNIT_OTHER);
+        } else {
+          const kind = length === 3 ? SHORT_WEEKDAY : WEEKDAY;
+          this.addDate(kind, false, UNIT_OTHER);
+        }
+        return true;
+      case "h":
+        this.addDate(HOUR, length > 1, UNIT_HOUR);
+        return true;
+      case "m":
+        this.readMonthOrMinute(length);
+        return true;
+      case "s":
+        this.readSecond(length);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** `m` to `mmmmm`: a month, or a minute after an hour or a second. */
+  readMonthOrMinute(length: number): void {
+    if (length >= 3) {
+      const kind =
+        length === 3
+          ? SHORT_MONTH_NAME
+          : length === 5
+            ? MONTH_INITIAL
+            : MONTH_NAME;
+      this.addDate(kind, false, UNIT_OTHER);
+      return;
+    }
+
+    const last = this.chunks.at(-1);
+    if (
+      last !== undefined &&
+      !last.used &&
+      (last.unit & (UNIT_HOUR | UNIT_SECOND)) !== 0
+    ) {
+      // m after an hour or a second is a minute
+      last.used = true;
+      this.addDate(MINUTE, length > 1, UNIT_MINUTE);
+    } else {
+      this.addDate(MONTH, length > 1, UNIT_OTHER).indeterminate = true;
+    }
+  }
+
+  /** `s` or `ss`, which makes an `m` just before it a minute. */
+  readSecond(length: number): void {
+    const last = this.chunks.at(-1);
+    const second = this.addDate(SECOND, length > 1, UNIT_SECOND);
+    if (last !== undefined && (last.unit & UNIT_MINUTE) !== 0) {
+      second.used = true;
+    } else if (last?.indeterminate === true) {
+      // m before a second is a minute
+      last.indeterminate = false;
+      last.unit = UNIT_MINUTE;
+      last.piece.kind = MINUTE;
+      second.used = true;
+    }
+  }
+}
+
+/**
+ * The tokens of a code's one section, when a text section after it is all
+ * it has besides: undefined for a code of more sections.
+ */
+function dateSection(tokens: Token[]): Token[] | undefined {
+  const sectionEnd = tokens.findIndex((token) => token.type === "BREAK");
+  if (sectionEnd === -1) {
+    return tokens;
+  }
+  const rest = tokens.slice(sectionEnd + 1);
+  return rest.length === 1 && rest[0]?.type === "TEXT"
+    ? tokens.slice(0, sectionEnd)
+    : undefined;
+}
+
+/** Whether a compiled format gives what numfmt gives on the check values. */
+function matchesReference(
+  compiled: DateFormat,
+  code: string,
+  reference: ReferenceFormat,
+): boolean {
+  try {
+    return CHECKS.every((value) => compiled(value) === reference(code, value));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A function that formats dates and times like numfmt, or undefined for a
  * code with anything else. `reference` is numfmt with the parser's options:
@@ -170,160 +355,25 @@ export function compileDateFormat(
   code: string,
   reference: ReferenceFormat,
 ): DateFormat | undefined {
-  let tokens: Token[] = tokenize(code);
-
-  // one section, and a text section after it at most
-  const sectionEnd = tokens.findIndex((token) => token.type === "BREAK");
-  if (sectionEnd !== -1) {
-    const rest = tokens.slice(sectionEnd + 1);
-    if (rest.length !== 1 || rest[0]?.type !== "TEXT") {
-      return undefined;
-    }
-    tokens = tokens.slice(0, sectionEnd);
+  const tokens = dateSection(tokenize(code));
+  if (tokens === undefined) {
+    return undefined;
   }
 
-  const pieces: Piece[] = [];
-  const chunks: Chunk[] = [];
-  let locale = "";
-  let clock = 24;
-  let dates = 0;
-
-  const add = (kind: number, pad = false, text = ""): Piece => {
-    // literals next to each other are one
-    const last = pieces.at(-1);
-    if (kind === LITERAL && last?.kind === LITERAL) {
-      last.text += text;
-      return last;
-    }
-    const piece = { kind, pad, text };
-    pieces.push(piece);
-    return piece;
-  };
-  const addDate = (piece: number, pad: boolean, unit: number): Chunk => {
-    const chunk = {
-      piece: add(piece, pad),
-      unit,
-      used: false,
-      indeterminate: false,
-    };
-    chunks.push(chunk);
-    dates++;
-    return chunk;
-  };
-
-  for (const { type, value } of tokens) {
-    switch (type) {
-      case "DATETIME": {
-        const name = value.toLowerCase();
-        const length = name.length;
-        const last = chunks.at(-1);
-        switch (name[0]) {
-          case "y":
-            addDate(length <= 2 ? SHORT_YEAR : YEAR, false, UNIT_OTHER);
-            break;
-          case "d":
-          case "a":
-            if (name === "d" || name === "dd") {
-              addDate(DAY_OF_MONTH, length === 2, UNIT_OTHER);
-            } else {
-              addDate(
-                length === 3 ? SHORT_WEEKDAY : WEEKDAY,
-                false,
-                UNIT_OTHER,
-              );
-            }
-            break;
-          case "h":
-            addDate(HOUR, length > 1, UNIT_HOUR);
-            break;
-          case "m":
-            if (length === 3) {
-              addDate(SHORT_MONTH_NAME, false, UNIT_OTHER);
-            } else if (length === 5) {
-              addDate(MONTH_INITIAL, false, UNIT_OTHER);
-            } else if (length > 3) {
-              addDate(MONTH_NAME, false, UNIT_OTHER);
-            } else if (
-              last !== undefined &&
-              !last.used &&
-              (last.unit & (UNIT_HOUR | UNIT_SECOND)) !== 0
-            ) {
-              // m after an hour or a second is a minute
-              last.used = true;
-              addDate(MINUTE, length > 1, UNIT_MINUTE);
-            } else {
-              addDate(MONTH, length > 1, UNIT_OTHER).indeterminate = true;
-            }
-            break;
-          case "s": {
-            const second = addDate(SECOND, length > 1, UNIT_SECOND);
-            if (last !== undefined && (last.unit & UNIT_MINUTE) !== 0) {
-              second.used = true;
-            } else if (last?.indeterminate === true) {
-              // m before a second is a minute
-              last.indeterminate = false;
-              last.unit = UNIT_MINUTE;
-              last.piece.kind = MINUTE;
-              second.used = true;
-            }
-            break;
-          }
-          default:
-            // eras and Buddhist years
-            return undefined;
-        }
-        break;
-      }
-      case "AMPM":
-        clock = 12;
-        add(value === "A/P" ? SHORT_AM_PM : AM_PM);
-        dates++;
-        break;
-      case "LOCALE":
-        if (locale !== "" || !isLocaleOnly(value)) {
-          return undefined;
-        }
-        locale = `[$${value}]`;
-        break;
-      case "STRING":
-      case "ESCAPED":
-      case "CHAR":
-      case "SLASH":
-      case "COMMA":
-      case "POINT":
-      case "PAREN":
-      case "DIGIT":
-      case "CURRENCY":
-        add(LITERAL, false, value);
-        break;
-      case "SPACE":
-      case "SKIP":
-        add(LITERAL, false, " ");
-        break;
-      case "MINUS":
-        add(NEGATIVE);
-        break;
-      case "PLUS":
-        add(POSITIVE);
-        break;
-      case "FILL":
-      case "COLOR":
-        // nothing to write
-        break;
-      default:
-        return undefined;
-    }
-  }
-  if (dates === 0) {
+  const reader = new Reader();
+  if (!tokens.every((token) => reader.read(token)) || reader.dates === 0) {
     return undefined;
   }
 
   let names: Names;
   try {
-    names = readNames(locale, reference);
+    names = readNames(reader.locale, reference);
   } catch {
     return undefined;
   }
+
+  // the signs are the locale's words too
+  const { pieces, clock } = reader;
   for (const piece of pieces) {
     if (piece.kind === NEGATIVE || piece.kind === POSITIVE) {
       piece.text = piece.kind === NEGATIVE ? names.negative : names.positive;
@@ -331,6 +381,8 @@ export function compileDateFormat(
     }
   }
 
+  // the hot path: a function call for each piece costs a twentieth
+  // eslint-disable-next-line complexity -- one switch over the pieces
   const compiled = (value: number): string | undefined => {
     if (!(value >= 0 && value < LAST_DATE)) {
       return undefined;
@@ -349,7 +401,8 @@ export function compileDateFormat(
     }
 
     const [year, month, day] = toYMD(date);
-    const hour = Math.floor(time / 60 / 60) % 60;
+    // time is under a day, so the hour is under 24
+    const hour = Math.floor(time / 3600);
     const minute = Math.floor(time / 60) % 60;
     const second = time % 60;
 
@@ -406,14 +459,5 @@ export function compileDateFormat(
     return text;
   };
 
-  try {
-    for (const value of CHECKS) {
-      if (compiled(value) !== reference(code, value)) {
-        return undefined;
-      }
-    }
-  } catch {
-    return undefined;
-  }
-  return compiled;
+  return matchesReference(compiled, code, reference) ? compiled : undefined;
 }

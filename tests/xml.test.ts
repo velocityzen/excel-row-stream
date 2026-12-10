@@ -16,6 +16,7 @@ import {
   scanWithHtmlparser2,
   type XmlEvent,
 } from "./support/xml.js";
+import { encodeText } from "./support/xlsx.js";
 
 const open = (
   name: string,
@@ -430,6 +431,62 @@ describe("XmlParser as a stream", () => {
       handler,
     );
     expect(events).toStrictEqual([open("v"), text("€😀"), close("v")]);
+  });
+
+  /** The events of the bytes, a byte at a time and in one chunk. */
+  async function eventsOf(bytes: Buffer): Promise<XmlEvent[][]> {
+    const results: XmlEvent[][] = [];
+    for (const pieces of [
+      [...bytes].map((byte) => Buffer.from([byte])),
+      [bytes],
+    ]) {
+      const { handler, events } = eventCollector();
+      await parseXml(Readable.from(pieces), handler);
+      results.push(events);
+    }
+    return results;
+  }
+
+  const DOCUMENT = '<?xml version="1.0"?><v a="é">€😀</v>';
+  const EVENTS = [open("v", { a: "é" }), text("€😀"), close("v")];
+
+  test.each([
+    ["UTF-8 with a byte order mark", "utf8-bom"],
+    ["UTF-16LE with a byte order mark", "utf16le-bom"],
+    ["UTF-16BE with a byte order mark", "utf16be-bom"],
+    // without one, the `<?` they start with tells them apart
+    ["UTF-16LE", "utf16le"],
+    ["UTF-16BE", "utf16be"],
+  ] as const)("reads %s, cut anywhere", async (_name, encoding) => {
+    for (const events of await eventsOf(encodeText(DOCUMENT, encoding))) {
+      expect(events).toStrictEqual(EVENTS);
+    }
+  });
+
+  test("keeps a U+FEFF after the byte order mark as text", async () => {
+    const xml = "\uFEFF<v>x</v>";
+    for (const encoding of ["utf8-bom", "utf16le-bom"] as const) {
+      const { handler, events } = eventCollector();
+      await parseXml(Readable.from([encodeText(xml, encoding)]), handler, {
+        allText: true,
+      });
+      expect(events).toStrictEqual([
+        text("\uFEFF"),
+        open("v"),
+        text("x"),
+        close("v"),
+      ]);
+    }
+  });
+
+  test.each([
+    ["nothing", ""],
+    ["a lone <", "<"],
+    ["the start of UTF-16 <?", "<\0"],
+  ])("reads %s, too short to tell, as UTF-8", async (_name, input) => {
+    for (const events of await eventsOf(Buffer.from(input, "latin1"))) {
+      expect(events).toStrictEqual([]);
+    }
   });
 
   test("fails with what its handler throws, as it reads or at the end", async () => {

@@ -1,8 +1,12 @@
 import { readFile } from "node:fs/promises";
+import { Readable, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { describe, expect, test } from "vitest";
+import { createExcelParserStream, type RowWithValues } from "../lib/index.js";
 import {
   buildParts,
   buildWorkbook,
+  chunks,
   fixture,
   parseBytes,
   row,
@@ -13,6 +17,24 @@ import {
 } from "./support/xlsx.js";
 
 const DEADLINE = 5_000;
+const EMPTY = Buffer.alloc(0);
+
+/** Parses the chunks as they are, empty ones too. */
+async function parseChunks(pieces: Buffer[]): Promise<RowWithValues[]> {
+  const rows: RowWithValues[] = [];
+  await pipeline(
+    Readable.from(pieces),
+    createExcelParserStream({ matchSheet: /.*/ }),
+    new Writable({
+      objectMode: true,
+      write(row: RowWithValues, _encoding, callback) {
+        rows.push(row);
+        callback();
+      },
+    }),
+  );
+  return rows;
+}
 
 describe("broken input settles with an error", () => {
   test("truncated at any point", async () => {
@@ -150,17 +172,55 @@ describe("input that is fine", () => {
     );
   });
 
+  // Found by the QA audit: unzipper acknowledges a write only once it has
+  // taken bytes from it, so an empty chunk stalled the stream for good.
+  test.each([
+    ["first", (pieces: Buffer[]) => [EMPTY, ...pieces]],
+    [
+      "in the middle",
+      (pieces: Buffer[]) => pieces.flatMap((piece) => [piece, EMPTY]),
+    ],
+    ["last", (pieces: Buffer[]) => [...pieces, EMPTY]],
+    [
+      "many in a row",
+      (pieces: Buffer[]) => [EMPTY, EMPTY, ...pieces, EMPTY, EMPTY],
+    ],
+  ])("an empty chunk %s doesn't stall the stream", async (_where, place) => {
+    const bytes = await readFile(fixture("predefined_formats.xlsx"));
+    const rows = await withDeadline(
+      parseChunks(place(chunks(bytes, 1024))),
+      DEADLINE,
+    );
+    expect(rows).toHaveLength(7);
+  });
+
+  test("input of nothing but empty chunks fails", async () => {
+    await expect(
+      withDeadline(parseChunks([EMPTY, EMPTY]), DEADLINE),
+    ).rejects.toBeInstanceOf(Error);
+  });
+
   test("bytes after the end of the zip are ignored", async () => {
     const bytes = await readFile(fixture("predefined_formats.xlsx"));
     const trailing = Buffer.concat([bytes, Buffer.from("trailing bytes")]);
 
-    for (const chunkSize of [64, 1024, 64 * 1024]) {
+    for (const chunkSize of [1, 7, 64, 1024, 64 * 1024]) {
       const rows = await withDeadline(
         parseBytes(trailing, {}, chunkSize),
         DEADLINE,
       );
       expect(rows).toHaveLength(7);
     }
+  });
+
+  test("so are writes that all come after the end of the zip", async () => {
+    const bytes = await readFile(fixture("predefined_formats.xlsx"));
+    const pieces = [
+      ...chunks(bytes, 1024),
+      ...Array.from({ length: 50 }, () => Buffer.from("more bytes")),
+    ];
+
+    expect(await withDeadline(parseChunks(pieces), DEADLINE)).toHaveLength(7);
   });
 
   test("the last column, XFD", async () => {
@@ -181,6 +241,7 @@ describe("input that is fine", () => {
           data: `<row r="1"><c r="A1"><v>1</c></row><row r="2"><c r="A2" t="s"><v>`,
         },
       ],
+      sharedStrings: ["s"],
     });
 
     await expect(

@@ -1,6 +1,7 @@
 import { createNumberFormatter } from "./format.js";
 import { createStringItemCollector, decodeXString } from "./parts.js";
 import {
+  cellName,
   getColumnNumber,
   getRowNumber,
   MAX_COLUMNS,
@@ -8,14 +9,15 @@ import {
 } from "./reference.js";
 import type {
   RowWithValues,
-  WorkBookSharedStrings,
-  WorkBookStyles,
+  WorkbookSharedStrings,
+  WorkbookStyles,
 } from "./types.js";
 import type { XmlHandler } from "./xml.js";
 
 export interface SheetContext {
-  styles: WorkBookStyles;
-  sharedStrings: WorkBookSharedStrings;
+  styles: WorkbookStyles;
+  /** undefined when the workbook has no shared strings part */
+  sharedStrings: WorkbookSharedStrings | undefined;
   date1904: boolean;
 }
 
@@ -61,32 +63,44 @@ export function createSheetHandler(
   let inline: string | undefined;
   let inInline = false;
 
+  /**
+   * A shared string by its index. An index past the end of the table is an
+   * empty string, as Excel shows it; with no table at all, the text is lost,
+   * so the sheet fails rather than give empty strings.
+   */
+  function sharedString(index: string): string {
+    if (sharedStrings === undefined) {
+      throw new Error(
+        `Cell ${cellName(column, rowNumber)} is a shared string, but the workbook has no shared strings part`,
+      );
+    }
+    return sharedStrings[Number.parseInt(index, 10)] ?? "";
+  }
+
   function cellValue(): unknown {
+    if (value === undefined && type !== "inlineStr") {
+      return null;
+    }
+
     switch (type) {
       case "s":
-        return value === undefined
-          ? null
-          : (sharedStrings[Number.parseInt(value, 10)] ?? "");
+        return sharedString(value ?? "");
 
       case "inlineStr":
         return inline ?? (value === undefined ? null : decodeXString(value));
 
       case "str":
-        return value === undefined ? null : decodeXString(value);
+        return decodeXString(value ?? "");
 
       case "b":
-        return value === undefined
-          ? null
-          : value === "1" || value.toLowerCase() === "true";
+        return value === "1" || value?.toLowerCase() === "true";
 
       case "e": // error, such as #DIV/0!
       case "d": // ISO 8601 date
         return value ?? null;
 
       default:
-        return value === undefined
-          ? null
-          : formatNumber(value, styles.cellXfs[style] ?? 0);
+        return formatNumber(value ?? "", styles.cellXfs[style] ?? 0);
     }
   }
 

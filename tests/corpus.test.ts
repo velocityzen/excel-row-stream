@@ -35,6 +35,12 @@ describe("files that can't be read fail with an Error", () => {
       "poi/duplicate-filename-case-insensitive.xlsx",
       "the second time as xl/worksheets/Sheet1.xml",
     ],
+    // its rels name a shared strings part the zip doesn't hold: the text of
+    // its cells is lost
+    [
+      "exceljs/missing-bits.xlsx",
+      "Cell A1 is a shared string, but the workbook has no shared strings part",
+    ],
     // an empty zip, and a Word document
     ["poi/invalid.xlsx", "isn't an xlsx file"],
     [
@@ -70,7 +76,6 @@ const WORKBOOKS = [
   "exceljs/invalid-xml.xlsx",
   "exceljs/libre-calc-as-excel-2007-365.xlsx",
   "exceljs/libre-calc-as-office-open-xml-spreadsheet.xlsx",
-  "exceljs/missing-bits.xlsx",
   "exceljs/shared_string_with_escape.xlsx",
   "exceljs/test-issue-1842.xlsx",
   "poi/52575_main.xlsx",

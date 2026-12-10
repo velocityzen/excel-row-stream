@@ -12,7 +12,7 @@ export interface XmlAttributes {
   get(name: string): string | undefined;
   /** The name of every attribute, in order, repeats included. */
   names(): string[];
-  /** The first attribute of each name, but `__proto__`. */
+  /** @internal The first attribute of each name, but `__proto__`: for tests. */
   toObject(): Record<string, string>;
 }
 
@@ -54,6 +54,83 @@ export class Gate {
       this.#waiting = resume;
     }
   }
+}
+
+/** Turns a part's bytes into text, chunk by chunk. */
+interface Decoder {
+  write(bytes: Buffer): string;
+  end(): string;
+}
+
+function utf8Decoder(): Decoder {
+  const decoder = new StringDecoder("utf8");
+  return { write: (bytes) => decoder.write(bytes), end: () => decoder.end() };
+}
+
+function utf16Decoder(encoding: "utf-16le" | "utf-16be"): Decoder {
+  const decoder = new TextDecoder(encoding, { ignoreBOM: true });
+  return {
+    write: (bytes) => decoder.decode(bytes, { stream: true }),
+    end: () => decoder.decode(),
+  };
+}
+
+interface Encoding {
+  /** the bytes a part in this encoding starts with */
+  start: readonly number[];
+  decoder: () => Decoder;
+  /** how many of those bytes are a byte order mark, not text */
+  bom: number;
+}
+
+/**
+ * How a part's first bytes say it is encoded, as XML's appendix F reads
+ * them: a byte order mark, or `<?` in UTF-16 without one. ECMA-376 allows
+ * UTF-8 and UTF-16; any other start is UTF-8.
+ */
+const ENCODINGS: readonly Encoding[] = [
+  { start: [0xef, 0xbb, 0xbf], decoder: utf8Decoder, bom: 3 },
+  { start: [0xff, 0xfe], decoder: () => utf16Decoder("utf-16le"), bom: 2 },
+  { start: [0xfe, 0xff], decoder: () => utf16Decoder("utf-16be"), bom: 2 },
+  {
+    start: [0x3c, 0x00, 0x3f, 0x00],
+    decoder: () => utf16Decoder("utf-16le"),
+    bom: 0,
+  },
+  {
+    start: [0x00, 0x3c, 0x00, 0x3f],
+    decoder: () => utf16Decoder("utf-16be"),
+    bom: 0,
+  },
+];
+
+const UTF8: Encoding = { start: [], decoder: utf8Decoder, bom: 0 };
+
+/**
+ * The encoding the first bytes show, or undefined while they could still
+ * start more than one: at the end of the input, UTF-8.
+ */
+function detectEncoding(head: Uint8Array, end: boolean): Encoding | undefined {
+  let undecided = false;
+  for (const encoding of ENCODINGS) {
+    const { start } = encoding;
+    const length = Math.min(head.length, start.length);
+    let same = true;
+    for (let i = 0; i < length; i++) {
+      if (head[i] !== start[i]) {
+        same = false;
+        break;
+      }
+    }
+    if (!same) {
+      continue;
+    }
+    if (length === start.length) {
+      return encoding;
+    }
+    undecided = true;
+  }
+  return undecided && !end ? undefined : UTF8;
 }
 
 const TAB = 9;
@@ -285,8 +362,8 @@ export interface XmlParserOptions {
   /** Holds each write until the consumer of the handler's output can take more. */
   gate?: Gate;
   /**
-   * Report all text, outside elements too, as if every element asked for
-   * it: to compare the parser with other XML parsers.
+   * @internal Report all text, outside elements too, as if every element
+   * asked for it: for tests that compare the parser with other XML parsers.
    */
   allText?: boolean;
 }
@@ -326,7 +403,10 @@ export interface XmlParserOptions {
 export class XmlParser extends Writable {
   readonly #handler: XmlHandler;
   readonly #gate: Gate | undefined;
-  readonly #decoder = new StringDecoder("utf8");
+  // the decoder, once the first bytes have shown the encoding; until then,
+  // those bytes
+  #decoder: Decoder | undefined;
+  #head: Buffer = Buffer.alloc(0);
   readonly #attributes = new TagAttributes();
 
   // the open elements, innermost last: the names their close tags must
@@ -363,7 +443,7 @@ export class XmlParser extends Writable {
     callback: (error?: Error | null) => void,
   ): void {
     try {
-      this.scan(typeof chunk === "string" ? chunk : this.#decoder.write(chunk));
+      this.scan(typeof chunk === "string" ? chunk : this.#decode(chunk));
     } catch (error) {
       callback(toError(error));
       return;
@@ -380,12 +460,32 @@ export class XmlParser extends Writable {
 
   override _final(callback: (error?: Error | null) => void): void {
     try {
-      this.scanEnd(this.#decoder.end());
+      const rest = this.#decode(Buffer.alloc(0), true);
+      this.scanEnd(rest + (this.#decoder?.end() ?? ""));
     } catch (error) {
       callback(toError(error));
       return;
     }
     callback();
+  }
+
+  /** The text of the next bytes, once the first bytes show the encoding. */
+  #decode(bytes: Buffer, end = false): string {
+    if (this.#decoder !== undefined) {
+      return bytes.length === 0 ? "" : this.#decoder.write(bytes);
+    }
+
+    const head =
+      this.#head.length === 0 ? bytes : Buffer.concat([this.#head, bytes]);
+    const encoding = detectEncoding(head, end);
+    if (encoding === undefined) {
+      this.#head = head;
+      return "";
+    }
+
+    this.#head = Buffer.alloc(0);
+    this.#decoder = encoding.decoder();
+    return this.#decoder.write(head.subarray(encoding.bom));
   }
 
   /** Parses the next piece of the text. */
@@ -621,6 +721,7 @@ export class XmlParser extends Writable {
    * whitespace, sends the tag to `#scanTag` too: it ends the attribute
    * name loop before any name.
    */
+  // eslint-disable-next-line complexity -- the hot path: one loop over a tag's characters
   #simpleTag(text: string, from: number): number {
     const length = text.length;
     let i = from;
@@ -817,6 +918,7 @@ export class XmlParser extends Writable {
    * and where its attributes are. Names are read in loops of their own:
    * most of a tag is names and quoted values.
    */
+  // eslint-disable-next-line complexity -- the hot path: one loop over a tag's characters
   #scanTag(text: string, from: number, record: boolean): number {
     const length = text.length;
     let state = this.#tagState;
