@@ -37,6 +37,19 @@ async function openedSize(zip: Buffer): Promise<number> {
   return size;
 }
 
+/**
+ * Each entry's path, size and CRC-32. toStrictEqual compares bytes one at a
+ * time: on the 44 MB big.xlsx holds, that took seconds, past the timeout on
+ * a slow CI runner.
+ */
+function digest(entries: readonly { path: string; data?: Uint8Array }[]) {
+  return entries.map(({ path, data = new Uint8Array() }) => ({
+    path,
+    size: data.length,
+    crc: crc32(data),
+  }));
+}
+
 /** What the entries should read as: every one opened. */
 function expected(entries: readonly ZipEntrySpec[]) {
   return entries.map(({ path, data }) => ({ path, data: Buffer.from(data) }));
@@ -737,9 +750,9 @@ describe("ZipReader", () => {
       const bytes = readFileSync(fixture(name));
       const truth = Object.entries(unzipSync(bytes)).map(([path, data]) => ({
         path,
-        data: Buffer.from(data),
+        data,
       }));
-      expect(await read(bytes), name).toStrictEqual(truth);
+      expect(digest(await read(bytes)), name).toStrictEqual(digest(truth));
     }
   });
 });
