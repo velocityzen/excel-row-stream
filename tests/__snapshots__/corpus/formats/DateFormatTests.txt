@@ -1,0 +1,6 @@
+40 of 45 as Excel shows them
+"hh:mm:ss a/p" 17816.607951388887: Excel "02:35:27 p", ours "14:35:27 a/p"
+"H:M:S.00 a/p" 17816.607951388887: Excel "2:35:27.00 p", ours "14:35:27.00 a/p"
+"hh:mm:ss a/p" 36191.170208437499: Excel "04:05:06 a", ours "04:05:06 a/p"
+"H:M:S.00 a/p" 36191.170208437499: Excel "4:5:6.01 a", ours "4:5:6.01 a/p"
+"d \\d\\a\\y\\s h a/p" 17816.607951388887: Excel "11 days 2 p", ours "11 days 14 a/p"

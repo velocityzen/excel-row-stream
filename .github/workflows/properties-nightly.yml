@@ -1,0 +1,28 @@
+# Runs the Hegel property tests with a deeper, randomized search than the
+# pull-request run, which uses Hegel's derandomized `ci` profile.
+
+name: Nightly property tests
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+# the jobs only read the repository
+permissions:
+  contents: read
+
+jobs:
+  properties:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.x
+          cache: "npm"
+      - run: npm ci
+      - run: npm run test:props
+        env:
+          PROPERTY_TESTS: nightly

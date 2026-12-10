@@ -1,25 +1,22 @@
 {
   "compilerOptions": {
-    "allowJs": true,
-    "allowSyntheticDefaultImports": true,
-    "declaration": true,
-    "downlevelIteration": true,
-    "esModuleInterop": true,
-    "forceConsistentCasingInFileNames": true,
-    "isolatedModules": true,
-    "lib": ["esnext"],
+    "target": "es2022",
     "module": "esnext",
+    "lib": ["es2022"],
     "moduleResolution": "bundler",
-    "noEmit": true,
-    "noFallthroughCasesInSwitch": true,
-    "noImplicitReturns": true,
-    "resolveJsonModule": true,
-    "skipLibCheck": true,
-    "sourceMap": true,
+    "rootDir": "./lib",
+    "types": ["node"],
+    "esModuleInterop": true,
     "strict": true,
-    "target": "es2020",
-    "typeRoots": ["node_modules/@types", "./types"],
-    "declarationDir": "./build"
+    "noUncheckedIndexedAccess": true,
+    "noImplicitReturns": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "forceConsistentCasingInFileNames": true,
+    "stripInternal": true,
+    "skipLibCheck": true
   },
-  "include": ["types/**/*", "lib/**/*", "tests/**/*"]
+  "include": ["./lib/**/*"],
+  "exclude": ["./node_modules"]
 }
