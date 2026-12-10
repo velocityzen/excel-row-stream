@@ -327,6 +327,34 @@ export function chunksOf(
   return out;
 }
 
+/** About the most writes `fitChunkSizes` lets one input take. */
+export const MAX_WRITES = 20_000;
+
+/**
+ * The chunk sizes, scaled up by a whole factor when cutting `length` bytes
+ * with them would take more than about `maxWrites` writes. Empty chunks stay
+ * empty and the pattern stays the same. A 130 KB file cut a byte at a time
+ * makes 130,000 trips through zlib's thread pool, seconds on a busy machine
+ * with no row to show, and finds nothing a small file cut the same way
+ * doesn't.
+ */
+export function fitChunkSizes(
+  sizes: readonly number[],
+  length: number,
+  maxWrites = MAX_WRITES,
+): readonly number[] {
+  const perRound = sizes.reduce((sum, size) => sum + size, 0);
+  if (perRound === 0) {
+    return sizes; // chunksOf rejects these
+  }
+  const writes = Math.ceil(length / perRound) * sizes.length;
+  if (writes <= maxWrites) {
+    return sizes;
+  }
+  const scale = Math.ceil(writes / maxWrites);
+  return sizes.map((size) => size * scale);
+}
+
 export async function parseBytes(
   bytes: Uint8Array,
   options: Partial<WorkbookStreamOptions> = {},
@@ -366,6 +394,36 @@ export async function withDeadline<T>(
         }, ms);
       }),
     ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Runs `work` and rejects once `ms` pass without it calling `progress`. The
+ * deadline moves with each call, so work that is slow but keeps going, such
+ * as a large file fed a byte at a time to a slow runner, settles; only work
+ * that stops fails.
+ */
+export async function withProgressDeadline<T>(
+  work: (progress: () => void) => Promise<T>,
+  ms: number,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  let stall: (error: Error) => void = () => undefined;
+  const stalled = new Promise<never>((_, reject) => {
+    stall = reject;
+  });
+  const progress = (): void => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      stall(new Error(`did not settle: no progress for ${ms} ms`));
+    }, ms);
+  };
+
+  progress();
+  try {
+    return await Promise.race([work(progress), stalled]);
   } finally {
     clearTimeout(timer);
   }

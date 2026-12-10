@@ -17,9 +17,11 @@ import {
   buildParts,
   chunksOf,
   escapeXml,
+  fitChunkSizes,
   PART_ENCODINGS,
   styles as stylesXml,
   withDeadline,
+  withProgressDeadline,
   type PartEncoding,
   type ZipOptions,
 } from "../support/xlsx.js";
@@ -1144,9 +1146,23 @@ export interface ParseSettings {
   internals?: WorkbookStreamInternals;
 }
 
+/** Yields the chunks, calling `progress` as each one is taken. */
+function* reporting(
+  chunks: readonly Buffer[],
+  progress: () => void,
+): Generator<Buffer> {
+  for (const chunk of chunks) {
+    progress();
+    yield chunk;
+  }
+}
+
 /**
- * Parses the bytes in chunks and waits until the parser has closed, so its
- * temporary files are gone; rejects if that takes longer than `deadline`.
+ * Parses the bytes in chunks, scaled up for a large input by
+ * `fitChunkSizes`, and waits until the parser has closed, so its temporary
+ * files are gone. Rejects if the parser goes `deadline` ms without
+ * taking a chunk or giving a row, or takes longer than that to close: a
+ * parse that is slow but keeps going isn't a hang.
  */
 export async function parse(
   bytes: Uint8Array,
@@ -1168,22 +1184,29 @@ export async function parse(
 
   let error: unknown;
   try {
-    await withDeadline(
-      pipeline(
-        Readable.from(chunksOf(bytes, chunkSizes)),
-        parser,
-        new Writable({
-          objectMode: true,
-          write(row: RowWithValues, _encoding, callback) {
-            rows.push(row);
-            if (slow) {
-              setImmediate(callback);
-            } else {
-              callback();
-            }
-          },
-        }),
-      ),
+    await withProgressDeadline(
+      (progress) =>
+        pipeline(
+          Readable.from(
+            reporting(
+              chunksOf(bytes, fitChunkSizes(chunkSizes, bytes.length)),
+              progress,
+            ),
+          ),
+          parser,
+          new Writable({
+            objectMode: true,
+            write(row: RowWithValues, _encoding, callback) {
+              progress();
+              rows.push(row);
+              if (slow) {
+                setImmediate(callback);
+              } else {
+                callback();
+              }
+            },
+          }),
+        ),
       deadline,
     );
   } catch (thrown) {
