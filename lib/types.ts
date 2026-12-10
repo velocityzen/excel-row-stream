@@ -1,108 +1,54 @@
-import type { Entry } from "unzipper";
-
-export interface XmlNode {
-  name: string;
-  text: string;
-  attributes: Record<string, string>;
-}
-
 export interface RowWithValues {
+  /** The row's number in the sheet, starting from 1. */
   index: number;
   values: unknown[];
 }
 
 export interface RowWithColumns {
+  /** The row's number in the sheet, starting from 1. */
   index: number;
   columns: Record<string, unknown>;
 }
 
 export type RowAsObject = Record<string, unknown>;
 
-export interface Cell {
-  id: string;
-  value: unknown;
-  formula: boolean;
+export interface WorkbookStreamOptions {
+  /** Only sheets whose name matches are parsed. */
+  matchSheet: RegExp;
+  /** Show seconds in custom time formats. Defaults to `true`. */
+  alwaysAddSecondsToCustomTimeFormat?: boolean;
+  /** Skip rows whose cells are all empty. */
+  dropEmptyRows?: boolean;
+  /** Drop the empty cells at the end of each row. */
+  dropEmptyCells?: boolean;
 }
 
-export enum EntryType {
-  Info = "info",
-  Rels = "rels",
-  Styles = "styles",
-  SharedStrings = "sharedstrings",
-  Sheet = "sheet",
-}
-
+/** @internal */
 export interface WorkBookInfo {
-  sheetRelationshipsNames: Record<string, string>;
+  /** sheet name by relationship id */
+  sheetNames: Map<string, string>;
   date1904: boolean;
 }
 
-export interface EntryParserResultInfo {
-  type: EntryType.Info;
-  value: WorkBookInfo;
-}
-
+/** @internal */
 export interface WorkBookRels {
-  sheetRelationships: Record<string, string>;
+  /** relationship id by normalized zip path */
+  parts: Map<string, string>;
+  /** normalized zip paths of the worksheet parts */
+  worksheets: Set<string>;
+  /** normalized zip path of the styles part, if the workbook has one */
+  styles?: string;
+  /** normalized zip path of the shared strings part, if the workbook has one */
+  sharedStrings?: string;
 }
 
-export interface EntryParserResultRels {
-  type: EntryType.Rels;
-  value: WorkBookRels;
-}
-
+/** @internal */
 export interface WorkBookStyles {
-  hasFormatCodes: boolean;
-  formatCodes: Record<string, string>;
-  workBookStyles: XmlNode[];
-  xfs: XmlNode[];
+  /** custom number format codes by number format id */
+  formatCodes: Map<number, string>;
+  /** number format id of each cell format, by cell style index */
+  cellXfs: number[];
 }
 
-export interface EntryParserResultStyles {
-  type: EntryType.Styles;
-  value: WorkBookStyles;
-}
-
+/** @internal */
 export type WorkBookSharedStrings = string[];
-
-export interface EntryParserResultSharedStrings {
-  type: EntryType.SharedStrings;
-  value: WorkBookSharedStrings;
-}
-
-export interface WorkSheet {
-  id: number;
-  path: string;
-}
-
-export type DeferredWorkSheet = WorkSheet & {
-  tmpFilePath: string;
-  cleanupCallback: () => void;
-};
-
-export interface EntryParserResultSheet {
-  type: EntryType.Sheet;
-  value: WorkSheet;
-}
-
-export interface EntryParserResultIgnore {
-  type: "ignore";
-  value: string; // this will have ingored entry name
-}
-
-export type EntryParserResult =
-  | EntryParserResultIgnore
-  | EntryParserResultInfo
-  | EntryParserResultRels
-  | EntryParserResultStyles
-  | EntryParserResultSharedStrings
-  | EntryParserResultSheet;
-
-export type EntryParser = (entry: Entry) => Promise<EntryParserResult>;
-
-export interface WorkbookStreamOptions {
-  matchSheet: RegExp;
-  alwaysAddSecondsToCustomTimeFormat?: boolean;
-  dropEmptyRows?: boolean;
-  dropEmptyCells?: boolean;
-}

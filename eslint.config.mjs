@@ -1,14 +1,15 @@
 // @ts-check
 import eslint from "@eslint/js";
+import { defineConfig } from "eslint/config";
 import tseslint from "typescript-eslint";
 
-export default tseslint.config(
-  { ignores: ["build/*"] },
+export default defineConfig(
+  { ignores: ["build/*", "coverage/*"] },
   {
     files: ["lib/**/*.ts", "tests/**/*.ts"],
     languageOptions: {
       parserOptions: {
-        projectService: true,
+        project: "./tsconfig.eslint.json",
         tsconfigRootDir: import.meta.dirname,
       },
     },
@@ -18,7 +19,16 @@ export default tseslint.config(
       tseslint.configs.stylisticTypeChecked,
       {
         rules: {
-          "functional/no-mixed-types": ["off"],
+          "@typescript-eslint/array-type": "off",
+          "@typescript-eslint/no-unused-vars": [
+            "error",
+            {
+              argsIgnorePattern: "^_",
+              caughtErrorsIgnorePattern: "^_",
+              destructuredArrayIgnorePattern: "^_",
+              varsIgnorePattern: "^_",
+            },
+          ],
           "@typescript-eslint/restrict-template-expressions": [
             "error",
             { allowNumber: true },

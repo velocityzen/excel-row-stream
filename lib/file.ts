@@ -1,32 +1,37 @@
-import { createReadStream } from "fs";
-import { Writable } from "stream";
-import { pipeline } from "stream/promises";
-import type { RowWithValues, WorkbookStreamOptions } from "./types";
-import createExcelWorkbookStream from "./workbook";
+import { createReadStream } from "node:fs";
+import { Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { toError } from "./helpers.js";
+import type { RowWithValues, WorkbookStreamOptions } from "./types.js";
+import { createExcelWorkbookStream } from "./workbook.js";
 
-interface ParseExcelRowsOptions extends WorkbookStreamOptions {
+export interface ParseExcelRowsOptions extends WorkbookStreamOptions {
+  /** Path of the xlsx file. */
   file: string;
+  /** Called for each row; a throw stops parsing and rejects the promise. */
   onRow: (row: RowWithValues) => void;
 }
 
+/** Parses an xlsx file and calls `onRow` for each row of the matched sheets. */
 export async function parseExcelRows({
   file,
   onRow,
-  ...opts
+  ...options
 }: ParseExcelRowsOptions): Promise<void> {
-  const fileStream = createReadStream(file);
-  const parserStream = createExcelWorkbookStream(opts);
-  const resultStream = new Writable({
-    objectMode: true,
-    write(row: RowWithValues, _encoding, callback) {
-      try {
-        onRow(row);
+  await pipeline(
+    createReadStream(file),
+    createExcelWorkbookStream(options),
+    new Writable({
+      objectMode: true,
+      write(row: RowWithValues, _encoding, callback) {
+        try {
+          onRow(row);
+        } catch (error) {
+          callback(toError(error));
+          return;
+        }
         callback();
-      } catch (error) {
-        parserStream.destroy(error as Error);
-      }
-    },
-  });
-
-  await pipeline(fileStream, parserStream, resultStream);
+      },
+    }),
+  );
 }

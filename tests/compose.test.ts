@@ -1,165 +1,193 @@
-import { createReadStream } from "fs";
-import { Transform, Writable } from "stream";
-import { pipeline } from "stream/promises";
+import { Readable, Transform, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createReadStream } from "node:fs";
 import { describe, expect, test } from "vitest";
-
 import {
   createExcelParserStream,
   createRowToRowAsObjectStream,
   createRowToRowWithColumnsStream,
   createThrowIfEmptyStream,
-  RowAsObject,
-  RowWithColumns,
-  RowWithValues,
-} from "../lib";
+  type RowWithValues,
+} from "../lib/index.js";
+import { buildWorkbook, chunks, fixture, row } from "./support/xlsx.js";
 
-describe("Compose stream", () => {
-  test("row has columns", async () => {
-    const fileStream = createReadStream(
-      "./tests/fixtures/predefined_formats.xlsx",
-    );
-    const parserStream = createExcelParserStream({
-      matchSheet: /.*/,
-      dropEmptyRows: true,
-    });
-
-    const withColumnsStream = createRowToRowWithColumnsStream();
-
-    const resultStream = new Writable({
+async function collect(
+  ...streams: NodeJS.ReadWriteStream[]
+): Promise<unknown[]> {
+  const out: unknown[] = [];
+  await pipeline(
+    createReadStream(fixture("predefined_formats.xlsx")),
+    createExcelParserStream({ matchSheet: /.*/, dropEmptyRows: true }),
+    ...(streams as [NodeJS.ReadWriteStream]),
+    new Writable({
       objectMode: true,
-      write(row: RowWithColumns, _encoding, callback) {
-        expect(row.columns).toBeDefined();
-
-        if (row.index === 2) {
-          expect(row.columns.Nome).toBe("jhon");
-          expect(row.columns["Data di nascita"]).toBe("9/27/86");
-        }
-
+      write(chunk: unknown, _encoding, callback) {
+        out.push(chunk);
         callback();
       },
-    });
+    }),
+  );
+  return out;
+}
 
-    await pipeline(fileStream, parserStream, withColumnsStream, resultStream);
+async function collectRows(
+  rows: RowWithValues[],
+  stream: Transform,
+): Promise<unknown[]> {
+  const out: unknown[] = [];
+  await pipeline(
+    Readable.from(rows),
+    stream,
+    new Writable({
+      objectMode: true,
+      write(chunk: unknown, _encoding, callback) {
+        out.push(chunk);
+        callback();
+      },
+    }),
+  );
+  return out;
+}
+
+describe("createRowToRowWithColumnsStream", () => {
+  test("keys rows by the header", async () => {
+    const rows = await collect(createRowToRowWithColumnsStream());
+
+    expect(rows).toHaveLength(6);
+    expect(rows[0]).toStrictEqual({
+      index: 2,
+      columns: {
+        Nome: "jhon",
+        Cognome: "doe",
+        sesso: "maschio",
+        "Data di nascita": "9/27/1986",
+        cellulare: 1111111111,
+        email: "test@gmail.com",
+        provincia: "milano",
+        cap: 20064,
+        comune: "gorgonzola",
+        nazione: "italia",
+      },
+    });
   });
 
-  test("row has sanitized columns", async () => {
-    const fileStream = createReadStream(
-      "./tests/fixtures/predefined_formats.xlsx",
+  test("sanitizes column names", async () => {
+    const rows = await collect(
+      createRowToRowWithColumnsStream({
+        sanitizeColumnName: (columnName) =>
+          columnName.toLowerCase().replace(/\W/g, "_"),
+      }),
     );
-    const parserStream = createExcelParserStream({
-      matchSheet: /.*/,
-      dropEmptyRows: true,
+
+    expect(rows[0]).toMatchObject({
+      index: 2,
+      columns: { nome: "jhon", data_di_nascita: "9/27/1986" },
     });
-
-    const withColumnsStream = createRowToRowWithColumnsStream({
-      sanitizeColumnName: (columnName) =>
-        columnName.toLowerCase().replace(/\W/g, "_"),
-    });
-
-    const resultStream = new Writable({
-      objectMode: true,
-      write(row: RowWithColumns, _encoding, callback) {
-        expect(row.columns).toBeDefined();
-
-        if (row.index === 2) {
-          expect(row.columns.nome).toBe("jhon");
-          expect(row.columns.data_di_nascita).toBe("9/27/86");
-        }
-
-        callback();
-      },
-    });
-
-    await pipeline(fileStream, parserStream, withColumnsStream, resultStream);
   });
 
-  test("row as values object", async () => {
-    const fileStream = createReadStream(
-      "./tests/fixtures/predefined_formats.xlsx",
-    );
-    const parserStream = createExcelParserStream({
-      matchSheet: /.*/,
-      dropEmptyRows: true,
+  test("takes the header from the first row it gets, whatever its index", async () => {
+    // row 1 holds only a styled empty cell, so dropEmptyRows drops it
+    const bytes = buildWorkbook({
+      sheets: [
+        {
+          name: "Data",
+          data:
+            row(1, `<c r="A1" s="0"/>`) +
+            row(2, `<c r="A2" t="s"><v>0</v></c>`) +
+            row(3, `<c r="A3"><v>5</v></c>`),
+        },
+      ],
+      sharedStrings: ["name"],
     });
 
-    const asObjectsStream = createRowToRowAsObjectStream();
-
-    const resultStream = new Writable({
-      objectMode: true,
-      write(row: unknown[], _encoding, callback) {
-        expect(Array.isArray(row)).toBe(true);
-        callback();
-      },
-    });
-
-    await pipeline(fileStream, parserStream, asObjectsStream, resultStream);
-  });
-
-  test("row as columns object", async () => {
-    const fileStream = createReadStream(
-      "./tests/fixtures/predefined_formats.xlsx",
-    );
-    const parserStream = createExcelParserStream({
-      matchSheet: /.*/,
-      dropEmptyRows: true,
-    });
-
-    const withColumnsStream = createRowToRowWithColumnsStream({
-      sanitizeColumnName: (columnName) =>
-        columnName.toLowerCase().replace(/\W/g, "_"),
-    });
-
-    const asObjectsStream = createRowToRowAsObjectStream();
-
-    let index = 1;
-    const resultStream = new Writable({
-      objectMode: true,
-      write(row: RowAsObject, _encoding, callback) {
-        expect(row.index).toBeUndefined();
-        if (index === 1) {
-          expect(row.nome).toBe("jhon");
-          expect(row.data_di_nascita).toBe("9/27/86");
-        }
-        index++;
-        callback();
-      },
-    });
-
+    const out: unknown[] = [];
     await pipeline(
-      fileStream,
-      parserStream,
-      withColumnsStream,
-      asObjectsStream,
-      resultStream,
+      Readable.from(chunks(bytes)),
+      createExcelParserStream({ matchSheet: /.*/, dropEmptyRows: true }),
+      createRowToRowWithColumnsStream(),
+      new Writable({
+        objectMode: true,
+        write(chunk: unknown, _encoding, callback) {
+          out.push(chunk);
+          callback();
+        },
+      }),
     );
+
+    expect(out).toStrictEqual([{ index: 3, columns: { name: 5 } }]);
   });
 
-  test("throw if no data", async () => {
-    const fileStream = createReadStream(
-      "./tests/fixtures/predefined_formats.xlsx",
-    );
-    const parserStream = createExcelParserStream({
-      matchSheet: /.*/,
-      dropEmptyRows: true,
-    });
+  test("any column name is an own property, and extra values are dropped", async () => {
+    const [result] = (await collectRows(
+      [
+        { index: 1, values: ["__proto__", "constructor", "a", "a"] },
+        { index: 2, values: [1, 2, 3, 4, 5] },
+      ],
+      createRowToRowWithColumnsStream(),
+    )) as { columns: Record<string, unknown> }[];
 
-    const filterStream = new Transform({
+    expect(result?.columns).toStrictEqual(
+      Object.fromEntries([
+        ["__proto__", 1],
+        ["constructor", 2],
+        ["a", 4],
+      ]),
+    );
+    expect(Object.keys(result?.columns ?? {})).toStrictEqual([
+      "__proto__",
+      "constructor",
+      "a",
+    ]);
+    expect(Object.getPrototypeOf(result?.columns)).toBe(Object.prototype);
+  });
+});
+
+describe("createRowToRowAsObjectStream", () => {
+  test("emits values", async () => {
+    const rows = await collect(createRowToRowAsObjectStream());
+
+    expect(rows).toHaveLength(7);
+    expect(rows.every(Array.isArray)).toBe(true);
+    expect(rows[1]).toContain("jhon");
+  });
+
+  test("emits columns", async () => {
+    const rows = await collect(
+      createRowToRowWithColumnsStream({
+        sanitizeColumnName: (columnName) =>
+          columnName.toLowerCase().replace(/\W/g, "_"),
+      }),
+      createRowToRowAsObjectStream(),
+    );
+
+    expect(rows).toHaveLength(6);
+    expect(rows[0]).toMatchObject({
+      nome: "jhon",
+      data_di_nascita: "9/27/1986",
+    });
+    expect(rows[0]).not.toHaveProperty("index");
+  });
+});
+
+describe("createThrowIfEmptyStream", () => {
+  test("fails when no rows pass", async () => {
+    const skipAll = new Transform({
       objectMode: true,
-      write(row: RowWithValues, _encoding, callback) {
-        // skip all the data
+      transform(_row: RowWithValues, _encoding, callback) {
         callback();
       },
     });
 
-    const throwIfError = createThrowIfEmptyStream({
-      message: "Can not believe it",
-    });
+    await expect(
+      collect(
+        skipAll,
+        createThrowIfEmptyStream({ message: "Can not believe it" }),
+      ),
+    ).rejects.toThrow("Can not believe it");
+  });
 
-    try {
-      await pipeline(fileStream, parserStream, filterStream, throwIfError);
-      throw Error("Failed to fail");
-    } catch (e) {
-      expect((e as Error).message === "Can not believe it");
-    }
+  test("passes rows through", async () => {
+    const rows = await collect(createThrowIfEmptyStream({ message: "empty" }));
+    expect(rows).toHaveLength(7);
   });
 });

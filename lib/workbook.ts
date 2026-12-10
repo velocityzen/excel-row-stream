@@ -1,210 +1,340 @@
-import { Duplex } from "stream";
-import unzipper, { Entry } from "unzipper";
-
+import { Duplex, pipeline, Transform, type Readable } from "node:stream";
+import { crc32 } from "node:zlib";
+import unzipper, { type Entry } from "unzipper";
 import {
-  EntryType,
-  EntryParserResult,
-  WorkBookInfo,
-  WorkBookRels,
-  WorkBookStyles,
-  WorkBookSharedStrings,
-  WorkbookStreamOptions,
-  DeferredWorkSheet,
-} from "./types";
-
+  addSecondsToTimeFormats,
+  dropEmptyValues,
+  isEmptyRow,
+  toError,
+} from "./helpers.js";
 import {
+  emptyWorkBookStyles,
   parseWorkBookInfo,
   parseWorkBookRels,
-  parseWorkBookStyles,
   parseWorkBookSharedStrings,
-} from "./xml";
+  parseWorkBookStyles,
+} from "./parts.js";
+import { Spool } from "./spool.js";
+import type {
+  RowWithValues,
+  WorkBookInfo,
+  WorkBookRels,
+  WorkBookSharedStrings,
+  WorkBookStyles,
+  WorkbookStreamOptions,
+} from "./types.js";
+import { createSheetHandler } from "./worksheet.js";
+import { Gate, parseXml } from "./xml.js";
 
-import { getSheetName, parseWorkSheet, parseWorkSheetRows } from "./worksheet";
-import {
-  deferSheet,
-  isTempStream,
-  getSheetStream,
-  WorkSheetStream,
-} from "./deferred";
-import {
-  isEmpyRow,
-  dropEmptyValues,
-  asyncIterate,
-  fixStyles,
-  toError,
-} from "./helpers";
+// zip paths, lowercased: parts compare without case
+const WORKBOOK = "xl/workbook.xml";
+const WORKBOOK_RELS = "xl/_rels/workbook.xml.rels";
+const STYLES = "xl/styles.xml";
+const SHARED_STRINGS = "xl/sharedstrings.xml";
+const WORKSHEET = /^xl\/worksheets\/[^/]+\.xml$/;
 
-const entryMatch = new Map<RegExp, EntryType>([
-  [/^xl\/workbook\.xml/, EntryType.Info],
-  [/^xl\/_rels\/workbook\.xml\.rels/, EntryType.Rels],
-  [/^xl\/sharedStrings\.xml/, EntryType.SharedStrings],
-  [/^xl\/styles\.xml/, EntryType.Styles],
-  [/^xl\/(worksheets\/sheet(\d+)\.xml)/i, EntryType.Sheet],
-]);
+// how an OLE2 compound file starts, as a password-protected workbook and an
+// .xls file do, rather than a zip
+const OLE2_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0]);
 
-async function handleEntry(entry: Entry): Promise<EntryParserResult> {
-  let entryType: null | EntryType = null;
-  let match: null | RegExpMatchArray = null;
-
-  for (const [key, value] of entryMatch.entries()) {
-    match = entry.path.match(key);
-
-    if (!match) {
-      continue;
-    }
-
-    entryType = value;
-    break;
-  }
-
-  if (entryType && match) {
-    switch (entryType) {
-      case EntryType.Info:
-        return parseWorkBookInfo(entry);
-      case EntryType.Rels:
-        return parseWorkBookRels(entry);
-      case EntryType.SharedStrings:
-        return parseWorkBookSharedStrings(entry);
-      case EntryType.Styles:
-        return parseWorkBookStyles(entry);
-      case EntryType.Sheet:
-        return parseWorkSheet(entry, match[1], match[2]);
-    }
-  }
-
-  return {
-    type: "ignore",
-    value: entry.path,
-  };
+/** A copy without `g` and `y`, so `test` keeps no state between sheets. */
+function statelessRegExp(regex: RegExp): RegExp {
+  return regex.global || regex.sticky
+    ? new RegExp(regex.source, regex.flags.replace(/[gy]/g, ""))
+    : regex;
 }
 
-export default function createExcelWorkbookStream({
+/** `xl/worksheets/sheet1.xml` → `sheet1`, for sheets the workbook doesn't name. */
+function fileName(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1).replace(/\.xml$/, "");
+}
+
+/**
+ * The entry's data, failing at its end if its CRC-32 doesn't match the one
+ * in its header, so a corrupt entry that still inflates fails rather than
+ * giving wrong rows. Entries with a data descriptor keep their CRC-32 after
+ * the data, which unzipper doesn't pass on: those go unchecked.
+ */
+function verified(entry: Entry): Readable {
+  const { flags, crc32: expected } = entry.vars;
+  if (flags & 0x08) {
+    return entry;
+  }
+
+  let crc = 0;
+  const check = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      crc = crc32(chunk, crc);
+      callback(null, chunk);
+    },
+    flush(callback) {
+      callback(
+        crc === expected
+          ? null
+          : new Error(
+              `${entry.path} is corrupt: its CRC-32 is ${crc.toString(16)}, not ${expected.toString(16)}`,
+            ),
+      );
+    },
+  });
+
+  // errors reach the consumer through check, and its destroy reaches entry
+  return pipeline(entry, check, () => undefined);
+}
+
+interface SpooledSheet {
+  path: string;
+  file: Promise<string>;
+}
+
+export function createExcelWorkbookStream({
   matchSheet,
-  dropEmptyRows,
-  dropEmptyCells,
-  alwaysAddSecondsToCustomTimeFormat,
-}: WorkbookStreamOptions) {
-  let info: WorkBookInfo;
-  let rels: WorkBookRels;
-  let styles: WorkBookStyles;
-  let sharedStrings: WorkBookSharedStrings;
+  dropEmptyRows = false,
+  dropEmptyCells = false,
+  alwaysAddSecondsToCustomTimeFormat = true,
+}: WorkbookStreamOptions): Duplex {
+  const sheetPattern = statelessRegExp(matchSheet);
+  const abort = new AbortController();
+  const { signal } = abort;
+  const gate = new Gate();
+  const spool = new Spool();
+  const spooled: SpooledSheet[] = [];
 
-  let isProcessingSheet = false;
-  let isFinished = false;
-  // worksheets, deferred for parsing after all meta is parsed
-  const deferredSheets: DeferredWorkSheet[] = [];
+  let info: WorkBookInfo | undefined;
+  let rels: WorkBookRels | undefined;
+  let styles: WorkBookStyles | undefined;
+  let sharedStrings: WorkBookSharedStrings | undefined;
 
-  async function streamWorkSheet(workSheetStream: WorkSheetStream) {
-    const sheetName = getSheetName(info, rels, workSheetStream.sheet.path);
-    if (!matchSheet.test(sheetName)) {
-      if (isTempStream(workSheetStream)) {
-        workSheetStream.sheet.cleanupCallback();
-      } else {
-        workSheetStream.entry.autodrain();
-      }
-      return;
-    }
+  // Entries are handled one at a time in zip order. unzipper can emit the
+  // next entry while the last few kilobytes of the previous one are still
+  // unread, and two sheets must not push rows at the same time.
+  let queue = Promise.resolve();
+  let zipEnded = false;
+  let pendingWrite: ((error?: Error | null) => void) | undefined;
+  // the first bytes of the file, until there are enough to tell what it is
+  let start: Buffer | undefined = Buffer.alloc(0);
+  // the zip paths of the parts read so far, lowercased
+  const partPaths = new Map<string, string>();
+  let sawWorksheet = false;
 
-    const sheetStream = getSheetStream(workSheetStream);
-
-    await parseWorkSheetRows({
-      stream: sheetStream,
-      info,
-      styles,
-      sharedStrings,
-      onRow: (row) => {
-        if (dropEmptyRows && isEmpyRow(row)) {
-          return;
-        }
-        stream.push(dropEmptyCells ? dropEmptyValues(row) : row);
-      },
-    });
-
-    if (isTempStream(workSheetStream)) {
-      workSheetStream.sheet.cleanupCallback();
+  function fail(error: unknown): void {
+    if (!stream.destroyed) {
+      stream.destroy(toError(error));
     }
   }
 
-  function finish() {
-    if (deferredSheets.length > 0) {
-      asyncIterate(deferredSheets, (deferredSheet) =>
-        streamWorkSheet({ sheet: deferredSheet }),
-      )
-        .then(() => stream.push(null))
-        .catch((error: unknown) => stream.destroy(toError(error)));
+  function sheetName(path: string): string | undefined {
+    if (info === undefined || rels === undefined) {
+      return undefined;
+    }
 
+    const id = rels.parts.get(path);
+    return id === undefined ? undefined : info.sheetNames.get(id);
+  }
+
+  // A part is ready when it has been parsed, or when the rels say there's
+  // none. Rels without relationship types say nothing either way.
+  function isReady(part: unknown, target: "styles" | "sharedStrings"): boolean {
+    return (
+      part !== undefined ||
+      (rels !== undefined && rels.worksheets.size > 0 && !rels[target])
+    );
+  }
+
+  function emit(row: RowWithValues): void {
+    if (dropEmptyRows && isEmptyRow(row)) {
       return;
     }
 
+    if (!stream.push(dropEmptyCells ? dropEmptyValues(row) : row)) {
+      gate.close();
+    }
+  }
+
+  async function parseSheet(source: Readable): Promise<void> {
+    const handler = createSheetHandler(
+      {
+        styles: styles ?? emptyWorkBookStyles(),
+        sharedStrings: sharedStrings ?? [],
+        date1904: info?.date1904 ?? false,
+      },
+      emit,
+    );
+
+    await parseXml(source, handler, { gate, signal });
+  }
+
+  async function drain(entry: Entry): Promise<void> {
+    await entry.autodrain().promise();
+  }
+
+  async function handleSheet(entry: Entry, path: string): Promise<void> {
+    const name = sheetName(path);
+    if (name !== undefined && !sheetPattern.test(name)) {
+      await drain(entry);
+      return;
+    }
+
+    if (
+      name !== undefined &&
+      isReady(styles, "styles") &&
+      isReady(sharedStrings, "sharedStrings")
+    ) {
+      await parseSheet(verified(entry));
+      return;
+    }
+
+    // the sheet's name, the styles or the shared strings come later in the
+    // zip: keep the sheet on disk until the end
+    const file = spool.write(verified(entry), signal);
+    spooled.push({ path, file });
+    await file;
+  }
+
+  async function handleEntry(entry: Entry): Promise<void> {
+    const path = entry.path.replaceAll("\\", "/").toLowerCase();
+
+    // Part names compare without case, and a package holds each part once:
+    // readers disagree on which of two copies counts
+    const earlier = partPaths.get(path);
+    if (earlier !== undefined && !path.endsWith("/")) {
+      throw new Error(
+        `The zip holds the part ${earlier} twice, the second time as ${entry.path}`,
+      );
+    }
+    partPaths.set(path, entry.path);
+
+    if (path === WORKBOOK) {
+      info = await parseWorkBookInfo(verified(entry), signal);
+    } else if (path === WORKBOOK_RELS) {
+      rels = await parseWorkBookRels(verified(entry), signal);
+    } else if (path === STYLES || path === rels?.styles) {
+      const parsed = await parseWorkBookStyles(verified(entry), signal);
+      styles = alwaysAddSecondsToCustomTimeFormat
+        ? addSecondsToTimeFormats(parsed)
+        : parsed;
+    } else if (path === SHARED_STRINGS || path === rels?.sharedStrings) {
+      sharedStrings = await parseWorkBookSharedStrings(verified(entry), signal);
+    } else if (WORKSHEET.test(path) || rels?.worksheets.has(path)) {
+      sawWorksheet = true;
+      await handleSheet(entry, path);
+    } else {
+      await drain(entry);
+    }
+  }
+
+  async function finish(): Promise<void> {
+    await queue;
+
+    // an empty zip, or another kind of document, such as a .docx
+    if (info === undefined && !sawWorksheet) {
+      throw new Error(
+        "The zip has no workbook and no worksheets: it isn't an xlsx file",
+      );
+    }
+
+    for (const sheet of spooled) {
+      const file = await sheet.file;
+      const name = sheetName(sheet.path) ?? fileName(sheet.path);
+      if (sheetPattern.test(name)) {
+        await parseSheet(spool.read(file));
+      }
+      await spool.remove(file);
+    }
+
+    await spool.dispose();
     stream.push(null);
   }
 
-  const unzipStream = unzipper
-    .Parse()
-    .on("error", (error) => stream.destroy(error))
-    .on("finish", () => {
-      isFinished = true;
+  function onZipEnd(): void {
+    if (zipEnded) {
+      return;
+    }
 
-      if (!isProcessingSheet) {
-        finish();
-      }
-    })
-    .on("entry", (entry: Entry) => {
-      handleEntry(entry)
-        .then(async (result) => {
-          switch (result.type) {
-            case EntryType.Info:
-              info = result.value;
-              break;
+    zipEnded = true;
+    // unzipper never acknowledges a write that holds bytes past the end of
+    // the zip, so let the source carry on
+    const resume = pendingWrite;
+    pendingWrite = undefined;
+    resume?.();
 
-            case EntryType.Rels:
-              rels = result.value;
-              break;
+    finish().catch(fail);
+  }
 
-            case EntryType.Styles:
-              styles = fixStyles(result.value, {
-                addSecondsToCustomTimeFormat:
-                  alwaysAddSecondsToCustomTimeFormat ?? true,
-              });
-              break;
-
-            case EntryType.SharedStrings:
-              sharedStrings = result.value;
-              break;
-
-            case EntryType.Sheet:
-              isProcessingSheet = true;
-
-              // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-              if (!info || !rels || !styles || !sharedStrings) {
-                const deferredSheet = await deferSheet(entry, result.value);
-                deferredSheets.push(deferredSheet);
-              } else {
-                await streamWorkSheet({ sheet: result.value, entry });
-              }
-
-              isProcessingSheet = false;
-              break;
-
-            default:
-              entry.autodrain();
-          }
-
-          if (isFinished) {
-            finish();
-          }
-        })
-        .catch((error: unknown) => stream.destroy(toError(error)));
-    });
+  const unzip = unzipper.Parse();
+  unzip.on("error", fail);
+  unzip.on("entry", (entry: Entry) => {
+    queue = queue.then(() => handleEntry(entry));
+    queue.catch(fail);
+  });
+  // unzipper ends its readable side when it has read the end of central
+  // directory record, the only signal it gives when bytes follow the zip
+  unzip.on("end", onZipEnd);
+  unzip.resume();
 
   const stream = new Duplex({
     readableObjectMode: true,
-    allowHalfOpen: true,
+
     read() {
-      // reading is in the parseWorkSheetRows.onRow handler
+      gate.open();
     },
-    write(chunk, encoding, callback) {
-      unzipStream.write(chunk, encoding, callback);
+
+    write(chunk: Buffer, _encoding, callback) {
+      if (start !== undefined) {
+        start = Buffer.concat([
+          start,
+          chunk.subarray(0, OLE2_SIGNATURE.length),
+        ]);
+        if (start.length >= OLE2_SIGNATURE.length) {
+          const ole2 = start
+            .subarray(0, OLE2_SIGNATURE.length)
+            .equals(OLE2_SIGNATURE);
+          start = undefined;
+          if (ole2) {
+            callback(
+              new Error(
+                "The file is an OLE2 compound file, not a zip: a password-protected workbook or an .xls file, which can't be read",
+              ),
+            );
+            return;
+          }
+        }
+      }
+
+      if (zipEnded) {
+        // bytes after the end of the zip
+        callback();
+        return;
+      }
+
+      pendingWrite = callback;
+      unzip.write(chunk, (error) => {
+        if (pendingWrite === callback) {
+          pendingWrite = undefined;
+          callback(error);
+        }
+      });
+    },
+
+    final(callback) {
+      // a zip cut short makes unzipper fail with FILE_ENDED
+      if (!zipEnded && !unzip.writableEnded) {
+        unzip.end();
+      }
+      callback();
+    },
+
+    destroy(error, callback) {
+      abort.abort();
+      unzip.destroy();
+      spool.dispose().then(
+        () => {
+          callback(error);
+        },
+        () => {
+          callback(error);
+        },
+      );
     },
   });
 

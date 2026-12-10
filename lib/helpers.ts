@@ -1,103 +1,50 @@
-import { reduceRight } from "fp-ts/lib/Array";
-import { RowWithValues, WorkBookStyles } from "./types";
+import type { RowWithValues, WorkBookStyles } from "./types.js";
 
-interface FixStylesOptions {
-  addSecondsToCustomTimeFormat: boolean;
-}
+const TIME_WITHOUT_SECONDS = /h{1,2}:m{1,2}(:s{1,2})?/;
 
-export function fixStyles(
+/** Rewrites `h:mm` in custom number formats to `hh:mm:ss`. */
+export function addSecondsToTimeFormats(
   styles: WorkBookStyles,
-  { addSecondsToCustomTimeFormat }: FixStylesOptions,
 ): WorkBookStyles {
-  if (addSecondsToCustomTimeFormat && styles.hasFormatCodes) {
-    styles.formatCodes = Object.entries(styles.formatCodes).reduce<
-      Record<string, string>
-    >((map, [id, value]) => {
-      map[id] = value.replace(/h{1,2}:m{1,2}(:s{1,2})?/, "hh:mm:ss");
-      return map;
-    }, {});
+  for (const [id, code] of styles.formatCodes) {
+    styles.formatCodes.set(id, code.replace(TIME_WITHOUT_SECONDS, "hh:mm:ss"));
   }
 
   return styles;
 }
 
-export function isEmpyRow(row: RowWithValues): boolean {
-  return row.values.every((v) => v === undefined || v === null);
+function isEmpty(value: unknown): boolean {
+  return value === null || value === undefined;
 }
 
-export const dropEmpty = (arr: unknown[]) =>
-  reduceRight([], (v, arr: unknown[]) => {
-    if (arr.length === 0 && (v === undefined || v === null)) {
-      return arr;
-    }
+export function isEmptyRow(row: RowWithValues): boolean {
+  return row.values.every(isEmpty);
+}
 
-    arr.unshift(v);
-    return arr;
-  })(arr);
-
+/** Drops the empty cells at the end of the row. */
 export function dropEmptyValues({
   index,
   values,
 }: RowWithValues): RowWithValues {
+  let end = values.length;
+  while (end > 0 && isEmpty(values[end - 1])) {
+    end--;
+  }
+
   return {
     index,
-    values: dropEmpty(values),
+    values: end === values.length ? values : values.slice(0, end),
   };
 }
 
-export async function asyncIterate<T>(
-  arr: T[],
-  fn: (i: T) => Promise<void>,
-): Promise<void> {
-  // eslint-disable-next-line @typescript-eslint/await-thenable
-  for await (const el of arr) {
-    await fn(el);
-  }
-}
-
-export function getFormatId(strId?: string): null | number {
-  if (!strId) {
-    return null;
+export function toError(error: unknown): Error {
+  if (error instanceof Error) {
+    return error;
   }
 
-  const id = parseInt(strId, 10);
-  if (isNaN(id)) {
-    return null;
-  }
-
-  return id;
-}
-
-export function getColumnIndex(columnName: string): number {
-  let i = columnName.search(/\d/);
-  let colNum = 0;
-
-  columnName.replace(/\D/g, function (letter) {
-    colNum += (parseInt(letter, 36) - 9) * Math.pow(26, --i);
-    return "";
-  });
-
-  return colNum;
-}
-
-export function safeInsertAt<V>(
-  index: number,
-  value: V,
-  arr: (null | V)[],
-): (null | V)[] {
-  for (let i = arr.length; i < index; i++) {
-    if (arr[i] === undefined) {
-      arr[i] = null;
-    }
-  }
-  arr[index] = value;
-  return arr;
-}
-
-export function toError(e: unknown): Error {
   try {
-    return e instanceof Error ? e : new Error(String(e));
-  } catch (cause) {
-    return Error("Failed", { cause });
+    return new Error(String(error));
+  } catch {
+    return new Error("Non-error thrown", { cause: error });
   }
 }
